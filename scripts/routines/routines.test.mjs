@@ -1199,6 +1199,134 @@ const promoteJob = async (name) => {
 };
 const live = (text) => text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
 
+/** A job of social-owned.yml, or the whole file. */
+const ownedJob = async (name) => {
+  const { readFileSync } = await import("node:fs");
+  const wf = readFileSync(new URL("../../.github/workflows/social-owned.yml", import.meta.url), "utf8");
+  if (!name) return wf;
+  const at = wf.indexOf(`\n  ${name}:\n`), next = wf.slice(at + 1).search(/\n  [a-z-]+:\n/);
+  assert.ok(at > 0, name);
+  return wf.slice(at, next < 0 ? undefined : at + 1 + next);
+};
+/** Runs a step's shell as Actions does (`bash -e`), with a fake `gh` and `node` that log their arguments; nothing reaches GitHub. */
+async function ownedStep(script, env, { gh = "", node = "" } = {}) {
+  const { spawnSync } = await import("node:child_process");
+  const { readFileSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "release-posts-"));
+  const files = Object.fromEntries(["calls", "output", "summary"].map((f) => [f, join(dir, f)]));
+  for (const f of Object.values(files)) writeFileSync(f, "");
+  const fake = (name, body) => writeFileSync(join(dir, name), `#!/bin/bash\n{ printf '%s' ${name}; printf ' [%s]' "$@"; echo; } >> "${files.calls}"\n${body}\n`, { mode: 0o755 });
+  fake("gh", gh);
+  fake("node", node);
+  const r = spawnSync("bash", ["-e", "-c", script], {
+    encoding: "utf8", cwd: dir,
+    env: { PATH: `${dir}:/usr/bin:/bin`, HOME: dir, GITHUB_OUTPUT: files.output, GITHUB_STEP_SUMMARY: files.summary, GITHUB_REPOSITORY: APP_REPO, REPO: APP_REPO, ...env },
+  });
+  const read = Object.fromEntries(Object.entries(files).map(([k, f]) => [k, readFileSync(f, "utf8")]));
+  return { code: r.status, out: r.stdout + r.stderr, ...read, calls: read.calls.trim().split("\n") };
+}
+const STABLE = (tag) => `case "$*" in *releases/latest*) echo ${tag} ;; esac`;
+
+test("promote release-posts: once the release is stable, a job of its own starts social-owned.yml with only the version (#1930)", async () => {
+  const { wf, job } = await promoteJob("release-posts");
+  const step = runBlock(job, "Start the release posts");
+  const read = `gh [api] [repos/${APP_REPO}/releases/latest] [--jq] [.tag_name]`;
+  const ok = await ownedStep(step, { VERSION: "0.4.153" }, { gh: STABLE("v0.4.153") });
+  assert.equal(ok.code, 0, ok.out);
+  assert.deepEqual(ok.calls, [read, `gh [api] [-X] [POST] [repos/${APP_REPO}/actions/workflows/social-owned.yml/dispatches] [-f] [ref=main] [-f] [inputs[version]=0.4.153]`]);
+  assert.match(ok.summary, /^Release posts: started for \*\*v0\.4\.153\*\*/);
+  assert.doesNotMatch(ok.out, /::warning/);
+  // Whatever fails here, the promotion stands: green, a warning, and the summary with the way out.
+  for (const [name, gh, calls, why] of [
+    ["the dispatch is refused", `${STABLE("v0.4.153")}\ncase "$*" in *dispatches*) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;; esac`, 2, /GitHub refused the request or didn't answer/],
+    ["the dispatch hangs", `${STABLE("v0.4.153")}\ncase "$*" in *dispatches*) /bin/sleep 40 ;; esac`, 2, /GitHub refused the request or didn't answer/],
+    ["the stable release's answer hangs", "/bin/sleep 40", 1, /didn't say which release is stable/],
+    ["the stable release can't be read", "echo 'gh: HTTP 502' >&2; exit 1", 1, /didn't say which release is stable/],
+    ["another release is the stable one", STABLE("v0.4.154"), 1, /the latest stable release is another one/],
+    ["an empty answer", "", 1, /the latest stable release is another one/],
+  ]) {
+    const from = Date.now(), r = await ownedStep(step.replace("--kill-after=5 60 ", "--kill-after=5 1 "), { VERSION: "0.4.153" }, { gh });
+    assert.equal(r.code, 0, `${name}: ${r.out}`);
+    assert.ok(Date.now() - from < 30_000, `${name}: a request that hangs is cut`);
+    assert.equal(r.calls.length, calls, name);
+    assert.match(r.out, /^::warning title=Release posts::not started for v0\.4\.153: /m, name);
+    assert.match(r.summary, /^### Release posts NOT started\n\nv0\.4\.153 \*\*is\*\* stable \(nothing was undone\), but its posts didn't start: /, name);
+    assert.match(r.summary, why, name);
+    assert.match(r.summary, /files nothing\): `gh workflow run social-owned\.yml -f version=0\.4\.153`\n/, name);
+    assert.doesNotMatch(r.summary, /started for \*\*/, name);
+  }
+  for (const VERSION of ["", "0.4", "0.4.153\n::error::x", "0.4.153 -f ref=other", "$(id)"]) {
+    const r = await ownedStep(step, { VERSION }, { gh: STABLE("v0.4.153") });
+    assert.deepEqual([r.code, r.calls, r.out], [1, [""], "::error::bad version\n"], JSON.stringify(VERSION));
+  }
+
+  // The least it can hold: after `promote`, no environment, no secret, no checkout, and the only `actions: write` of the file.
+  const j = live(job);
+  assert.match(j, /\n    needs: promote\n    runs-on: ubuntu-24\.04\n    timeout-minutes: 5\n/, "only a promotion that succeeded, whatever the other jobs do");
+  // Its two requests, cut after a minute each, end well before the job's limit would make the run red.
+  assert.match(step, /\napi\(\) \{ timeout --kill-after=5 60 gh api "\$@"; \}\n/);
+  assert.equal((step.match(/\bgh api\b/g) ?? []).length, 1, "no request without that limit");
+  assert.doesNotMatch(j, /environment:|secrets\.|uses:|\n    if:/);
+  assert.match(j, /\n    permissions:\n      actions: write [^\n]*\n      contents: read [^\n]*\n    env:\n/);
+  assert.equal((live(wf).match(/actions: write/g) ?? []).length, 1);
+  assert.equal((live(wf).match(/\/dispatches/g) ?? []).length, 1);
+  assert.doesNotMatch(step, /\$\{\{/, "no expression inside the script");
+});
+
+test("social-owned: a promotion's version means its release, checked against the stable one, and never files twice (#1930)", async () => {
+  const wf = live(await ownedJob());
+  assert.match(wf, /\non:\n  schedule:\n(?:    - cron: "[^"]+"\n)+  workflow_dispatch:\n/, "the promotion's own dispatch is the only way in after one: no event says it ended");
+  assert.doesNotMatch(wf, /workflow_run/);
+  assert.match(wf, /\nconcurrency:\n  group: social-owned\n  cancel-in-progress: false\n/, "one run at a time, whatever started it: the second sees what the first filed");
+  assert.match(await ownedJob("record"), /\n  record:\n    if: github\.ref == 'refs\/heads\/main'\n/, "only main's code");
+  assert.match(await ownedJob("owned"), /\n    if: \$\{\{ !cancelled\(\) && github\.ref == 'refs\/heads\/main' && /);
+  assert.match(wf, /\n      version:\n        description: [^\n]+\n        type: string\n        required: false\n/);
+  for (const m of wf.matchAll(/\n(\s+)run: (?:\||[^\n]*)\n((?:\1  [^\n]*\n|[ \t]*\n)*)/g)) assert.doesNotMatch(m[0], /inputs\./, "an input reaches a script only through env:");
+
+  const kinds = [...wf.matchAll(/\n      KIND: \$\{\{ ([^\n]+) \}\}\n/g)].map((m) => m[1]);
+  assert.equal(kinds.length, 2);
+  assert.equal(kinds[0], kinds[1], "both jobs read it the same way");
+  const kind = (event_name, inputs = {}) => new Function("github", "inputs", `return ${kinds[0]}`)({ event_name }, inputs);
+  // What promote.yml sends, with the inputs' defaults filled in by GitHub.
+  assert.equal(kind("workflow_dispatch", { mode: "agent", kind: "weekly", version: "0.4.153" }), "release");
+  assert.equal(kind("workflow_dispatch", { mode: "agent", kind: "release", version: "" }), "release");
+  assert.equal(kind("workflow_dispatch", { mode: "agent", kind: "weekly", version: "" }), "weekly");
+  assert.equal(kind("workflow_dispatch", { mode: "seed", kind: "release", version: "" }), "weekly");
+  assert.equal(kind("schedule"), "weekly");
+
+  for (const name of ["record", "owned"]) {
+    const job = await ownedJob(name);
+    const which = runBlock(job, "Which release?");
+    assert.match(job, /- name: Which release\?\n        id: tag\n        if: env\.KIND == 'release'\n        env:\n          GH_TOKEN: \$\{\{ github\.token \}\}\n          VERSION: \$\{\{ inputs\.version \}\}\n/, name);
+    for (const [VERSION, tag, code, output] of [
+      ["0.4.153", "v0.4.153", 0, "tag=v0.4.153\n"],
+      ["", "v0.4.153", 0, "tag=v0.4.153\n"],
+      ["0.4.152", "v0.4.153", 1, ""],
+      ["0.4.153\n::warning::x", "v0.4.153", 1, ""],
+      ["0.4.153", "nightly", 1, ""],
+    ]) {
+      const r = await ownedStep(which, { VERSION }, { gh: STABLE(tag) });
+      assert.deepEqual([r.code, r.output], [code, output], `${name} ${JSON.stringify(VERSION)} ${tag}: ${r.out}`);
+      assert.doesNotMatch(r.out, /::warning::x/);
+    }
+  }
+
+  // owned.mjs check: 0 = not filed yet, 1 = already filed.
+  const job = await ownedJob("owned");
+  const filed = runBlock(job, "Already filed?");
+  assert.match(job, /TAG: \$\{\{ steps\.tag\.outputs\.tag \}\}\n          VERSION: \$\{\{ inputs\.version \}\}\n/);
+  for (const [name, GITHUB_EVENT_NAME, VERSION, rc, go] of [
+    ["a promotion, not filed yet", "workflow_dispatch", "0.4.153", 0, "go=1\n"],
+    ["the same promotion started again", "workflow_dispatch", "0.4.153", 1, ""],
+    ["a run by hand adds to the issue", "workflow_dispatch", "", 1, "go=1\n"],
+    ["the Monday backup", "schedule", "", 1, ""],
+  ]) {
+    const r = await ownedStep(filed, { GITHUB_EVENT_NAME, VERSION, KIND: "release", TAG: "v0.4.153" }, { node: `exit ${rc}` });
+    assert.deepEqual([r.code, r.output], [0, go], `${name}: ${r.out}`);
+    assert.deepEqual(r.calls, ["node [scripts/routines/owned.mjs] [check] [release] [v0.4.153]"], name);
+  }
+});
+
 test("workflows: promote's website PR — web-gate runs the website's code after its only token is revoked, web-version runs none (#1178)", async () => {
   const { wf, job: gateJob } = await promoteJob("web-gate");
   const { job: prJob } = await promoteJob("web-version");

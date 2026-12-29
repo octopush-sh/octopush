@@ -85,7 +85,8 @@ export function DirectResult({
       onReadDiff={() => navigate({ kind: "mode", mode: "review" })}
       rows={[
         stoppedAt ? { ...costRow(run, stages), how: `stopped at ${stoppedAt}`, tone: "warning" } : costRow(run, stages),
-        ranIn ?? placeRow(stages, execIsolation, gitIsolation),
+        // A read-only mission confines a Routine's run, and no other (#2155).
+        ranIn ?? placeRow(stages, execIsolation, detail?.byRoutine ? gitIsolation : null),
       ]}
       notes={notes}
       focusTitle={focusTitle}

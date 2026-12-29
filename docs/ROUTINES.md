@@ -32,7 +32,7 @@ The PM approves ideas at its check-ins, and you may too; everything else runs co
 | every 2 h (odd hours, :37) | [`web-build.yml`](../.github/workflows/web-build.yml) | the website's builder: one job per run — a web PR the web review sent back or whose CI is red, else the oldest `ready` octopush-web issue, else the oldest app-repo issue labelled `area:web` + `ready` (not `area:app`: that is app work) — built by a Claude agent in a checkout of octopush-web (its CLAUDE.md, checks via `octo-check build\|check\|consistency`, the app's stable `FEATURES.md` as the truth reference); the workflow opens or updates the PR in octopush-web (label `agent`) and, for an app-repo issue, comments the link there. After a job its `chain` job waits for that PR's CI, then starts the web review if a PR is ready for it and this builder again if there is more work ([Chaining](#chaining-the-lanes)) |
 | every 2 h (even hours, :47) | [`nightly-review.yml`](../.github/workflows/nightly-review.yml) | an independent Claude reviewer judges each green agent PR (up to 3) and says whether users will notice it (`user_visible`); `automerge.mjs` re-checks every rule on that exact commit and merges the approved ones (in a separate job; with a merge queue on `main`, puts them in it at that commit — [The merge queue](#the-merge-queue)) (retrying earlier approvals whose merge was skipped for a transient reason or a pause — main red, a release PR open), or parks them as `needs-owner`. Its `chain` job then starts the builder if it has work (a PR sent back, with red CI or a conflict, a PR that left the merge queue twice, an unclaimed `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-lanes)) |
 | every 2 h (even hours, :07) | [`web-review.yml`](../.github/workflows/web-review.yml) | an independent Claude reviewer judges each green web PR (up to 3) against octopush-web's CLAUDE.md, the truth rule (the app's `FEATURES.md` at its latest **stable** release), the design rules and the human-only areas, and posts the verdict. It never merges: approved web PRs are listed in the digest, for the PM to merge or for your `merge web#N`. Its `chain` job then starts the web builder if it has work (a PR sent back or with red CI, a `ready` issue) and the review again if a PR is ready that this run didn't look at ([Chaining](#chaining-the-lanes)) |
-| 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` moved and CI is green: notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
+| 05:13, 17:13 | [`nightly-release.yml`](../.github/workflows/nightly-release.yml) | if `main` has unreleased changes and its CI is green (it waits up to 30 min for that, following `main` if it moves; no result by then is a failed run that says so, not a quiet day — [What the release waits for](#runs-that-never-got-a-runner)): notes, What's new tips, clips, version bump, release PR, CI, merge (through `main`'s merge queue once it is on), tag → `release.yml` publishes a **beta** |
 | 06:37 | [`ideas.yml`](../.github/workflows/ideas.yml) | a Claude agent researches; at least 5 ranked ideas across app, API and site are filed — app and API ones here (label `area:app\|api`), website ones in octopush-web — and one digest issue here lists them all, then **Needs you** (only what stays yours: the stable promotion and `owner-decision` issues, or "Nothing needs you today.") and **The PM decides** (parked `needs-owner` issues and PRs, website and API PRs to merge, macOS CI that nothing will re-run) ([Answering the digest](#answering-the-digest)) |
 | 06:47 | [`social.yml`](../.github/workflows/social.yml) | the community routines for octopush-web's `marketing/` work, two jobs (see [Community routines](#community-routines)): `intel` — a Claude agent researches the market and competitors → issue **Market report YYYY-MM-DD**; then `drafts` (also when `intel` failed) — a Claude agent reads that report and the Reddit threads → issue **Social drafts YYYY-MM-DD** with comment drafts. Both issues land in **octopush-web**, label `social`, filed by the App's bot, which closes its earlier open issue of the same kind when it files the new one. Nothing is posted anywhere: you approve each draft in your PM chat |
 | Mon 06:30 · after each promotion | [`social-owned.yml`](../.github/workflows/social-owned.yml) | posts for Octopush's own X, Bluesky and LinkedIn page accounts (see [Owned posts](#owned-posts)): a Claude agent writes 3–5 posts (1–2 after a promotion) → issue "Owned posts YYYY-MM-DD" in octopush-web and one **draft** per post and channel in Buffer; nothing is published until you tap Add to Queue in Buffer |
@@ -324,8 +324,20 @@ and all three take that refusal as done.
 merge needs one, for the CI on that merge. Both give each attempt the full CI timeout (45 min),
 whoever asked for it: the count starts again when the run's attempt goes up. What can end them sooner
 is their step's own limit (`nightly-release.yml`; `land` stops itself within its budget). The wait for
-`main`'s CI before a release is one limit of 30 min for everything, re-runs included. All three judge
-one attempt of one run at a time, so a re-run that lands while they look is never read as a failure.
+`main`'s CI before a release is one limit of 30 min for everything, re-runs and merges included: a
+merge cancels the older commit's run (`ci.yml`), so the check reads `main` again before every look and
+waits for the CI of the newest commit, however often it moves, but never for longer. If the limit
+passes with no result (a run that hasn't ended, a cancelled one, none at all, or one that spent its
+attempts), the `nightly-release` run fails, and its summary says there was something to release and
+which commit gave no answer. The limit is looked at between two calls, so a `git` or a `gh` that hangs
+could outlast it: the script cuts the whole check 2 minutes after it, and the step has its own limit
+of 34. Both fail the run too, as does a check that ends without saying why. A day with nothing to
+release, or with a red `main`, stays green and says that instead. The next scheduled run tries again.
+The cut starts with the same check, which the script cuts at the same point: if a release made by hand
+landed meanwhile and left nothing to cut, it leaves without a release, and the run stays green.
+
+All three waits judge one attempt of one run at a time, so a re-run that lands while they look is never
+read as a failure.
 CI on a merge is only the run started for it: an earlier night's on the same `release-check/…`
 branch, which GitHub still lists first for a few seconds, is ignored. When the earlier runs can't be
 read, after three tries, the release goes on without that: it is still tagged only on a green run of
@@ -516,9 +528,9 @@ so the scripts would take `main` for unqueued and try direct merges that the que
 Unchanged, because they don't merge into this repo's `main`: `merge web#N` / `merge api#N`
 (`answers.mjs`, other repos), Epiku's auto-merge (`automerge.mjs --repo octopush-sh/epiku`, which
 keeps its "head contains `main`" rule), `promote.yml` (edits the release, opens a PR in
-octopush-web, pushes the Homebrew tap), the release's `v*`, `abandoned/v*` tags and
-`release-check/v*` branches (the ruleset covers `main` only), and the builder's `merge-main.sh`
-(merges `main` into an agent branch).
+octopush-web, pushes the Homebrew tap, starts the release's posts), the release's `v*`,
+`abandoned/v*` tags and `release-check/v*` branches (the ruleset covers `main` only), and the
+builder's `merge-main.sh` (merges `main` into an agent branch).
 
 **Enqueue, not auto-merge.** Every path uses GraphQL `enqueuePullRequest` with
 `expectedHeadOid` (`scripts/routines/merge-queue.mjs`), never `enablePullRequestAutoMerge`:
@@ -899,12 +911,26 @@ anything else fails the job.
 [`social-owned.yml`](../.github/workflows/social-owned.yml) writes the posts for Octopush's own
 accounts (X, Bluesky, the LinkedIn company page) around
 [`scripts/routines/owned.mjs`](../scripts/routines/owned.mjs). It runs Mondays at 06:30 Bogotá (a
-backup schedule at 11:10 skips a week already filed), and once after each successful
-`promote.yml` (kind `release`, about the latest stable release; `promote.yml` edits the release
-with `GITHUB_TOKEN`, which fires no `release` event, so the job listens for its completion).
+backup schedule at 11:10 skips a week already filed), and once after each promotion (kind
+`release`, about the release just promoted). `promote.yml` starts that one itself: its
+`release-posts` job, the only one there with `actions: write`, dispatches this workflow with the
+version, once `releases/latest` is that version. No event would do it: a promotion that the digest
+starts runs on `GITHUB_TOKEN`, and GitHub emits neither `release` nor `workflow_run` for what that
+token does; a dispatch is the exception. If the dispatch fails, or GitHub doesn't answer within a
+minute, the promotion stands and its run stays green, with a warning and, in the summary, the
+command that starts the posts: `gh workflow run social-owned.yml -f version=X.Y.Z`. A run with a
+`version` checks again that it is the latest stable release, and files nothing if that release
+already has its posts, so a second start is harmless. Two cases need a start by hand with
+`-f kind=release` and no `version`:
+- The issue was filed but Buffer failed: that run writes new posts, adds them to the same issue and
+  saves their drafts.
+- The release's run was waiting behind another one when a third arrived: runs go one at a time, and
+  GitHub keeps only the newest waiting one, so the release's is dropped (it shows as cancelled).
+
 **Run workflow** takes `mode` (`agent`; `seed` to file the hand-written first batch
 [`owned-seed.json`](../scripts/routines/owned-seed.json) with no agent; or `clips` to record
-every clip of the catalog as a workflow artifact, filing nothing) and `kind`.
+every clip of the catalog as a workflow artifact, filing nothing) and `kind`. A run you start
+without a `version` still adds to the issue when that week or release has one.
 
 - **The agent** (role `social`, brief `briefs/social-owned.md`) has web search, the checkout
   read-only and one output file, `.agent-out/social-owned.json`. No GitHub, no Buffer, no shell.

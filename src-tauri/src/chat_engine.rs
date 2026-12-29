@@ -3859,14 +3859,14 @@ const RUN_COMMAND_TIMEOUT_SECS: u64 = 600;
 const RUN_COMMAND_TIMEOUT_MAX: u64 = 3600;
 
 /// A conversation's posture as stored now (#1160): its mode in force, and
-/// its workspace's mission (ships nothing, runs sandboxed). A read that
-/// fails is the stricter answer.
+/// whether its workspace's mission runs sandboxed. A sandbox choice that
+/// can't be read counts as on.
 pub(crate) fn thread_posture(db: &Mutex<Db>, thread_id: &str) -> crate::talk_procs::Posture {
     let state = crate::permissions::thread_mode_state(db, thread_id);
     let db = db.lock();
     let mission = db.chat_thread_workspace(thread_id).ok().flatten().map(|w| db.active_mission_for_workspace(&w)).unwrap_or(Ok(None));
     let sandboxed = match &mission {
-        Ok(m) => m.as_ref().is_some_and(|m| crate::orchestrator::sandbox::sandbox_write_roots(&m.git_isolation, &m.exec_isolation, "").is_some()),
+        Ok(m) => m.as_ref().is_some_and(|m| crate::orchestrator::sandbox::mission_write_roots(m, "").is_some()),
         Err(_) => true,
     };
     crate::talk_procs::Posture { mode: state.effective, ships_nothing: crate::permissions::mission_ships_nothing(&mission), sandboxed }
@@ -3955,12 +3955,15 @@ impl MergedOutput {
 /// promptly instead of waiting on a process that may never exit. stdout/stderr
 /// are drained on threads (a full pipe buffer would deadlock the child).
 /// On timeout/cancel the whole process GROUP is killed and whatever output was
-/// captured so far is returned as evidence.
+/// captured so far is returned as evidence. With it, the exit code of a
+/// command that ended by itself, as a shell says it: 128 + N for one that
+/// signal N ended (a crash). `None` for one that was stopped here, or that
+/// never started.
 pub(crate) fn wait_command_bounded(
     mut command: std::process::Command,
     timeout_secs: u64,
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> (String, bool) {
+) -> (String, Option<i32>) {
     use std::sync::atomic::Ordering;
     command
         .stdin(std::process::Stdio::null())
@@ -3973,7 +3976,7 @@ pub(crate) fn wait_command_bounded(
     }
     let mut child = match command.spawn() {
         Ok(c) => c,
-        Err(e) => return (format!("Failed to execute command: {e}"), false),
+        Err(e) => return (format!("Failed to execute command: {e}"), None),
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -4039,8 +4042,10 @@ pub(crate) fn wait_command_bounded(
     let mut result = String::from_utf8_lossy(&bytes).into_owned();
     match ended {
         Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            let exit = status.code().or_else(|| status.signal().map(|signal| 128 + signal));
             if result.is_empty() {
-                result = format!("(exit code {})", status.code().unwrap_or(-1));
+                result = format!("(exit code {})", exit.unwrap_or(-1));
             }
             let note = (status.code() == Some(NOT_FOUND_EXIT)).then(|| not_found_note(&result));
             if result.len() > crate::chat_history::COMMAND_CAPTURE_BYTES {
@@ -4057,7 +4062,7 @@ pub(crate) fn wait_command_bounded(
                 }
                 result.push_str(&note);
             }
-            (result, status.success())
+            (result, exit)
         }
         Err(msg) => {
             // Timeout / stop / wait error: surface the reason first, then any
@@ -4067,7 +4072,7 @@ pub(crate) fn wait_command_bounded(
                 s.push_str("\n— output before the stop —\n");
                 s.push_str(&crate::chat_history::command_excerpt(&result, 20_000, true, ""));
             }
-            (s, false)
+            (s, None)
         }
     }
 }
@@ -4244,8 +4249,10 @@ pub(crate) async fn run_confined(
     ships_nothing: bool,
 ) -> (String, bool) {
     let (wp, input, flag) = (workspace.to_path_buf(), input.clone(), std::sync::Arc::clone(cancel));
-    tokio::task::spawn_blocking(move || run_command_kept(&wp, &input, roots.as_deref(), Some(&flag), ships_nothing, &[]))
+    let run = move || run_command_kept(&wp, &input, roots.as_deref(), Some(&flag), ships_nothing, &[]);
+    tokio::task::spawn_blocking(run)
         .await
+        .map(|(out, exit)| (out, exit == Some(0)))
         .unwrap_or_else(|e| (format!("tool execution task failed: {e}"), false))
 }
 
@@ -4515,12 +4522,12 @@ fn run_command_kept(
     cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ships_nothing: bool,
     env: &[(String, String)],
-) -> (String, bool) {
+) -> (String, Option<i32>) {
     let cmd = input.get("command").and_then(|c| c.as_str()).unwrap_or("");
     // Only Talk's director keeps a command running (#1160): every loop that
     // reaches here waits for it, so it isn't run rather than left to time out.
     if crate::talk_procs::keeps_running(input) {
-        return (crate::talk_procs::NOT_HERE.to_string(), false);
+        return (crate::talk_procs::NOT_HERE.to_string(), None);
     }
     let timeout_secs = run_command_timeout(input);
     // The PATH CLI stages spawn with (the login shell's, the app's and
@@ -4548,7 +4555,7 @@ fn run_command_kept(
                 c
             }
             Err(e) => {
-                return (format!("Sandbox unavailable — refusing to run the command unconfined: {e}"), false);
+                return (format!("Sandbox unavailable — refusing to run the command unconfined: {e}"), None);
             }
         }
     } else {
@@ -4564,18 +4571,19 @@ fn run_command_kept(
         // follow.
         match crate::ship_barrier::Barrier::for_workspace(workspace_path) {
             Ok(barrier) => barrier.apply(&mut command, &path),
-            Err(e) => return (crate::ship_barrier::unavailable(&e), false),
+            Err(e) => return (crate::ship_barrier::unavailable(&e), None),
         }
     }
     command.current_dir(workspace_path);
-    let (out, ok) = wait_command_bounded(command, timeout_secs, cancel);
+    let (out, exit) = wait_command_bounded(command, timeout_secs, cancel);
+    let ok = exit == Some(0);
     let out = with_read_only_note(out, ok, sandbox_roots);
     // No launch line names what its sandbox leaves out (#1900).
     let out = match sandbox_roots {
         Some(roots) => crate::orchestrator::sandbox::note_left_out(out, ok, roots),
         None => out,
     };
-    (out, ok)
+    (out, exit)
 }
 
 /// Execute a built-in workspace tool. When `sandbox_roots` is `Some`, the
@@ -4608,11 +4616,13 @@ pub(crate) fn execute_tool_checked(
     check: Option<&crate::talk_guard::WriteCheck>,
     ships_nothing: bool,
 ) -> (String, bool) {
-    execute_tool_with_env(workspace_path, name, input, sandbox_roots, cancel, check, ships_nothing, &[])
+    let (out, ok, _) = execute_tool_with_env(workspace_path, name, input, sandbox_roots, cancel, check, ships_nothing, &[]);
+    (out, ok)
 }
 
 /// [`execute_tool_checked`] with variables a `run_command` starts with: a
-/// crew stage's workspace ports (#1303).
+/// crew stage's workspace ports (#1303). With its exit code too, when it
+/// ended by itself, for the stage's evidence (#1921).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_tool_with_env(
     workspace_path: &Path,
@@ -4623,14 +4633,28 @@ pub(crate) fn execute_tool_with_env(
     check: Option<&crate::talk_guard::WriteCheck>,
     ships_nothing: bool,
     env: &[(String, String)],
+) -> (String, bool, Option<i32>) {
+    if name != "run_command" {
+        let (out, ok) = execute_file_tool(workspace_path, name, input, sandbox_roots, cancel, check);
+        return (out, ok, None);
+    }
+    // Sub-agents and stages read the head and tail; Talk keeps the
+    // whole output for recall (`run_command_kept`).
+    let (out, exit) = run_command_kept(workspace_path, input, sandbox_roots, cancel, ships_nothing, env);
+    let ok = exit == Some(0);
+    (crate::chat_history::command_excerpt(&out, crate::chat_history::COMMAND_SHOWN_BYTES, !ok, ""), ok, exit)
+}
+
+/// The tools of [`execute_tool_checked`] besides `run_command`.
+fn execute_file_tool(
+    workspace_path: &Path,
+    name: &str,
+    input: &serde_json::Value,
+    sandbox_roots: Option<&[String]>,
+    cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    check: Option<&crate::talk_guard::WriteCheck>,
 ) -> (String, bool) {
     match name {
-        // Sub-agents and stages read the head and tail; Talk keeps the
-        // whole output for recall (`run_command_kept`).
-        "run_command" => {
-            let (out, ok) = run_command_kept(workspace_path, input, sandbox_roots, cancel, ships_nothing, env);
-            (crate::chat_history::command_excerpt(&out, crate::chat_history::COMMAND_SHOWN_BYTES, !ok, ""), ok)
-        }
         "read_file" => {
             let path = input.get("path").and_then(|p| p.as_str()).unwrap_or("");
             read_file_tool(path, input, std::fs::File::open(workspace_path.join(path)))
@@ -6259,7 +6283,7 @@ impl ChatEngine {
     }
 
     /// `submit_findings` (#1238): store the report for `mission_id` (the
-    /// ship-nothing mission the turn offered the tool for) and announce it.
+    /// mission the turn offered the tool for) and announce it.
     /// `None`: the tool wasn't offered here, so nothing is stored.
     fn submit_findings(
         &self,
@@ -6270,7 +6294,7 @@ impl ChatEngine {
         input: &serde_json::Value,
     ) -> (String, bool) {
         let Some(mission_id) = mission_id else {
-            return ("submit_findings is only for a mission that ships nothing; nothing was stored.".to_string(), false);
+            return ("submit_findings isn't offered in this mission; nothing was stored.".to_string(), false);
         };
         let known = crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
         // It locks the database only to read and to store, not to scrub.
@@ -6658,8 +6682,7 @@ impl ChatEngine {
             .lock()
             .get_chat_message(message_id)?
             .ok_or_else(|| AppError::Other("This sub-agent's report row is gone — nothing to update.".into()))?;
-        let mut spec: SubagentSpec = serde_json::from_str(&run.spec_json)
-            .map_err(|e| AppError::Other(format!("saved sub-agent run is unreadable: {e}")))?;
+        let mut spec = crate::chat_agents::saved_spec(&self.db, &run)?;
         let transcript: BlockedTranscript = serde_json::from_str(&run.transcript_json)
             .map_err(|e| AppError::Other(format!("saved sub-agent transcript is unreadable: {e}")))?;
         if transcript.messages.is_empty() {
@@ -7186,18 +7209,14 @@ impl ChatEngine {
         // Sandbox scope for this turn's in-process tools: Some(write_roots) when
         // the mission is confined. When set, run_command routes to the
         // seatbelt-wrapped execute_tool (bypassing the shared shell) and
-        // write_file is confined. A `readonly` mission (review/probe) is
-        // read-only-by-construction → Some(vec![]) (temp-only, no workspace
-        // writes); a `sandbox` mission → Some(vec![workspace]). Resolved once/turn.
+        // write_file is confined to Some(vec![workspace]). Resolved once/turn.
         let mission = self.db.lock().active_mission_for_workspace(&request.workspace_id);
-        // A mission that ships nothing (#1238) refuses pushes and remote
-        // changes in every mode. A mission that can't be read is treated as
-        // one: the posture never loosens on an error.
+        // No mission holds a conversation (#2155): its mode decides.
         let ships_nothing = crate::permissions::mission_ships_nothing(&mission);
-        // Its director may file the mission's findings (#1238).
+        // The director may file the mission's findings (#1238).
         let findings_mission: Option<String> = crate::findings::offered(&mission).map(|m| m.id.clone());
         let sandbox_roots: Option<Vec<String>> = mission.ok().flatten().and_then(|m| {
-            crate::orchestrator::sandbox::sandbox_write_roots(&m.git_isolation, &m.exec_isolation, &request.workspace_path)
+            crate::orchestrator::sandbox::mission_write_roots(&m, &request.workspace_path)
         });
 
         // Register a fresh cancellation flag for this turn, keyed by thread,
@@ -7263,8 +7282,8 @@ impl ChatEngine {
 
         // Talk checkpoint (#958): snapshot the tree before this turn can
         // write, so its files can be rewound later (a regenerate keeps the
-        // first attempt's checkpoint). A read-only mission can't write, so it
-        // takes none. `send_agentic` records how the turn left the tree. The
+        // first attempt's checkpoint). One with no folder to write takes
+        // none. `send_agentic` records how the turn left the tree. The
         // git work runs on a blocking thread, off the async runtime.
         let can_write = !matches!(sandbox_roots.as_deref(), Some([]));
         let turn_id = history.iter().rev().find(|m| m.role == "user").filter(|_| can_write).map(|m| m.id);
@@ -8811,12 +8830,9 @@ impl ChatEngine {
 /// `git status --porcelain` inside `workspace_path`. Used to credit file
 /// changes to the current agent turn when a tool other than write_file
 /// (e.g. run_command with sed) is what actually modified the file.
-fn git_status_files(workspace_path: &std::path::Path) -> std::collections::HashSet<String> {
+pub(crate) fn git_status_files(workspace_path: &std::path::Path) -> std::collections::HashSet<String> {
     let mut files = std::collections::HashSet::new();
-    let output = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(workspace_path)
-        .output();
+    let output = crate::own_git::on_index(workspace_path).args(["status", "--porcelain"]).output();
     let Ok(output) = output else { return files };
     if !output.status.success() {
         return files;
@@ -9622,20 +9638,21 @@ mod continuation_tests {
     #[test]
     fn a_ship_nothing_command_starts_behind_the_process_barrier() {
         let ws = tempfile::tempdir().unwrap();
+        crate::test_support::own_repo(ws.path());
         let path = crate::orchestrator::cli_runner::resolved_cli_path();
         let probe = serde_json::json!({ "command": "printf '%s|%s|%s' \"$PATH\" \"$GIT_CONFIG_COUNT\" \"${GIT_ASKPASS-unset}\"" });
         let hardening = crate::talk_shell::git_hardening_env()[0].1.clone();
-        let (out, ok) = run_command_kept(ws.path(), &probe, None, None, false, &[]);
-        assert!(ok && out == format!("{path}|{hardening}|{}", std::env::var("GIT_ASKPASS").unwrap_or_else(|_| "unset".into())), "{out}");
+        let (out, exit) = run_command_kept(ws.path(), &probe, None, None, false, &[]);
+        assert!(exit == Some(0) && out == format!("{path}|{hardening}|{}", std::env::var("GIT_ASKPASS").unwrap_or_else(|_| "unset".into())), "{out}");
         let barrier = crate::ship_barrier::Barrier::for_workspace(ws.path()).unwrap();
-        let (out, ok) = run_command_kept(ws.path(), &probe, None, None, true, &[]);
+        let (out, exit) = run_command_kept(ws.path(), &probe, None, None, true, &[]);
         let fields: Vec<&str> = out.split('|').collect();
-        assert!(ok && fields[0] == barrier.path(&path), "{out}");
+        assert!(exit == Some(0) && fields[0] == barrier.path(&path), "{out}");
         assert!(fields[1].parse::<usize>().unwrap() > hardening.parse::<usize>().unwrap(), "{out}");
         assert_eq!(fields[2], barrier.askpass().display().to_string(), "{out}");
         let push = serde_json::json!({ "command": "git push origin main" });
-        let (out, ok) = run_command_kept(ws.path(), &push, None, None, true, &[]);
-        assert!(!ok && out.contains("Octopush refused `git`"), "{out}");
+        let (out, exit) = run_command_kept(ws.path(), &push, None, None, true, &[]);
+        assert!(exit != Some(0) && out.contains("Octopush refused `git`"), "{out}");
         let (out, _) = run_command_kept(ws.path(), &push, None, None, false, &[]);
         assert!(!out.contains("Octopush refused"), "a Build or Fix mission's push isn't the barrier's: {out}");
     }
@@ -9647,11 +9664,11 @@ mod continuation_tests {
         let ws = tempfile::tempdir().unwrap();
         let env = crate::workspace_ports::PortBlock::new(40040).env();
         let probe = serde_json::json!({ "command": "printf '%s|%s|%s' \"$OCTOPUSH_PORT\" \"$OCTOPUSH_PORT_COUNT\" \"$CONDUCTOR_PORT\"" });
-        let (out, ok) = execute_tool_with_env(ws.path(), "run_command", &probe, None, None, None, false, &env);
+        let (out, ok, _) = execute_tool_with_env(ws.path(), "run_command", &probe, None, None, None, false, &env);
         assert!(ok && out.contains("40040|10|40040"), "{out}");
         let own = serde_json::json!({ "command": "OCTOPUSH_PORT=3000; printf '%s' \"$OCTOPUSH_PORT\"" });
-        let (out, ok) = run_command_kept(ws.path(), &own, None, None, false, &env);
-        assert!(ok && out.starts_with("3000"), "{out}");
+        let (out, exit) = run_command_kept(ws.path(), &own, None, None, false, &env);
+        assert!(exit == Some(0) && out.starts_with("3000"), "{out}");
     }
 
     #[test]
@@ -9660,8 +9677,8 @@ mod continuation_tests {
         // A real capture over 4 MB keeps its last line with room to spare.
         let ws = tempfile::tempdir().unwrap();
         let input = serde_json::json!({"command": "head -c 4500000 /dev/zero | tr '\\0' x; echo; echo 'error: LAST LINE'; exit 3"});
-        let (out, ok) = run_command_kept(ws.path(), &input, None, None, false, &[]);
-        assert!(!ok && out.len() <= COMMAND_CAPTURE_BYTES + 100, "{}", out.len());
+        let (out, exit) = run_command_kept(ws.path(), &input, None, None, false, &[]);
+        assert!(exit == Some(3) && out.len() <= COMMAND_CAPTURE_BYTES + 100, "{}", out.len());
         assert!(out.ends_with("error: LAST LINE\n"), "{:?}", &out[out.len().saturating_sub(80)..]);
         // The shared shell's capture, its exit code and the isolated-shell
         // prefix on top still fit, so the stored copy ends on the exit code.
@@ -10876,6 +10893,10 @@ mod tests {
         let marker = format!("octopush-sandbox-escape-{}.txt", std::process::id());
         std::os::unix::fs::symlink(&home, wp.join("link")).unwrap();
 
+        // One inside works, so what stops the other is not a sandbox that
+        // didn't start.
+        let (msg, ok) = execute_tool(wp, "write_file", &serde_json::json!({"path": "in.txt", "content": "x"}), Some(&roots));
+        assert!(ok, "a write inside the workspace works: {msg}");
         let (msg, ok) = execute_tool(
             wp,
             "write_file",
@@ -10885,7 +10906,7 @@ mod tests {
         let escaped = std::path::Path::new(&home).join(&marker);
         let existed = escaped.exists();
         let _ = std::fs::remove_file(&escaped); // best-effort cleanup
-        assert!(!ok, "symlink traversal must be blocked by the kernel: {msg}");
+        assert!(!ok && msg.contains("not permitted"), "symlink traversal must be blocked by the kernel: {msg}");
         assert!(!existed, "nothing may be written outside the workspace ($HOME)");
     }
 
@@ -12624,7 +12645,7 @@ mod tests {
         assert!(gate < cont.find("update_chat_message_content(").unwrap());
         // Nothing in the director writes a row around them.
         let turn = src.find("async fn run_agentic_turn(").unwrap();
-        let loop_body = &src[turn..turn + src[turn..].find("\nfn git_status_files").unwrap()];
+        let loop_body = &src[turn..turn + src[turn..].find("\npub(crate) fn git_status_files").unwrap()];
         assert!(!loop_body.contains(".insert_chat_message("), "the director writes rows only through the writers");
     }
 
@@ -12815,7 +12836,7 @@ mod tests {
     fn the_director_marks_what_winds_down_after_stop() {
         let engine = include_str!("chat_engine.rs");
         let turn = engine.find("async fn run_agentic_turn(").unwrap();
-        let body = &engine[turn..turn + engine[turn..].find("\nfn git_status_files").unwrap()];
+        let body = &engine[turn..turn + engine[turn..].find("\npub(crate) fn git_status_files").unwrap()];
         let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("the director's loop no longer has: {s}"));
         let command = at("backstop.set_winding(Some(crate::talk_stop::Winding::Command));");
         assert!(command < at("let join_result = loop {"), "marked before the command's wait");
@@ -12849,7 +12870,7 @@ mod tests {
         let claim = body.find("if !backstop.claim_note() {").expect("finish_stopped claims the note");
         assert!(claim < body.find("self.finish_with_note(").unwrap(), "{body}");
         let turn = engine.find("async fn run_agentic_turn(").unwrap();
-        let loop_body = &engine[turn..turn + engine[turn..].find("\nfn git_status_files").unwrap()];
+        let loop_body = &engine[turn..turn + engine[turn..].find("\npub(crate) fn git_status_files").unwrap()];
         assert!(!loop_body.contains("STOPPED_NOTE"), "the turn writes the note only through finish_stopped");
         let stops = loop_body.matches("self.finish_stopped(").count();
         assert!(stops >= 6, "{stops}");

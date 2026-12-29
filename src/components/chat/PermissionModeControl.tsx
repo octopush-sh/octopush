@@ -1,11 +1,9 @@
 import { tourId } from "../../lib/tour/ids";
 import { useEffect } from "react";
-import { Eye, Hand, Lock, PencilLine, type LucideIcon } from "lucide-react";
+import { Eye, Hand, PencilLine, type LucideIcon } from "lucide-react";
 import { usePermissionModeStore } from "../../stores/permissionModeStore";
 import { Selector } from "../controls/Selector";
-import { FOCUS_RING } from "../controls/Button";
 import {
-  FORCED_HINT,
   MODE_CHORD,
   PERMISSION_MODES,
   PERMISSION_MODE_HELP,
@@ -37,9 +35,7 @@ interface Props {
  * The Composer's permission-mode selector (#1231; a selector in the
  * composer's bar, Atelier, refined, #1352): Plan only, Ask first or Edit
  * freely for this conversation, readable at rest with its icon, the three
- * modes one click away. It shows the mode the turns run in, so a read-only
- * mission that forces Plan only shows as such, with a `Lock` and no popover,
- * and can't be changed. ⌘⌥P (the Composer's chord) moves to the next. A
+ * modes one click away, whatever the mission is for (#2155). ⌘⌥P (the Composer's chord) moves to the next. A
  * change during a turn applies from its next round.
  */
 export function PermissionModeControl({ threadId, streaming }: Props) {
@@ -56,22 +52,6 @@ export function PermissionModeControl({ threadId, streaming }: Props) {
   if (!mode) return null;
   const current = mode.effective;
   const label = PERMISSION_MODE_LABELS[current];
-
-  if (mode.forced) {
-    return (
-      <button
-        type="button"
-        aria-disabled="true"
-        aria-label={`Permission mode: ${label}. ${FORCED_HINT}`}
-        title={`${label}. ${FORCED_HINT} The mode can't be changed while it is.`}
-        data-tour="talk-permission-mode"
-        className={`flex h-7 cursor-default items-center gap-1.5 rounded-control border border-transparent px-2 text-[12.5px] text-octo-sage ${FOCUS_RING}`}
-      >
-        <Lock size={14} aria-hidden className="shrink-0 text-octo-mute" />
-        <span>{label}</span>
-      </button>
-    );
-  }
 
   const next = PERMISSION_MODE_LABELS[nextPermissionMode(current)];
   return (

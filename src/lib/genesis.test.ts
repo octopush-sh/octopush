@@ -24,8 +24,29 @@ describe("deriveProjectName", () => {
     expect(deriveProjectName("   ")).toBe("new-project");
   });
 
-  it("strips punctuation and non-ascii into a clean slug", () => {
-    expect(deriveProjectName("Café ordering system!!!")).toBe("caf-ordering-system");
+  it("strips punctuation and keeps an accented letter as its plain one", () => {
+    expect(deriveProjectName("Café ordering system!!!")).toBe("cafe-ordering-system");
+  });
+
+  it("names a prompt with accents after its plain letters (#2028)", () => {
+    expect(deriveProjectName("página de recetas")).toBe("pagina-recetas");
+    expect(deriveProjectName("diseño")).toBe("diseno");
+    expect(deriveProjectName("über")).toBe("uber");
+  });
+
+  it("spells the letters NFD doesn't split the usual way", () => {
+    expect(deriveProjectName("Straße Ørsted Łódź Æsir")).toBe("strasse-orsted-lodz-aesir");
+  });
+
+  it("leaves out Spanish filler as it does English", () => {
+    expect(deriveProjectName("Quiero una aplicación para la lista de compras con mi familia")).toBe(
+      "lista-compras-familia",
+    );
+  });
+
+  it("keeps new-project for a prompt with no Latin letters", () => {
+    expect(deriveProjectName("東京の天気アプリ")).toBe("new-project");
+    expect(deriveProjectName("Приложение для заметок")).toBe("new-project");
   });
 
   it("caps each token so a giant no-whitespace paste can't blow the name limit", () => {

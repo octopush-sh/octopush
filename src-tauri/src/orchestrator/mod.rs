@@ -408,13 +408,13 @@ pub fn mcp_skip_reason(api: bool, headless: bool, routine: bool) -> Option<&'sta
 }
 
 /// Drives runs: one stage at a time, pausing at checkpoints.
-/// How often a batch launched outside the ship-nothing posture checks
-/// whether its workspace's mission came to ship nothing (#1275).
+/// How often a Routine's batch launched outside the ship-nothing posture
+/// checks whether its workspace's mission came to hold it (#1275).
 const POSTURE_WATCH_SECS: u64 = 2;
 
 /// The journal line of a stage stopped because its workspace's mission came
 /// to ship nothing while it ran (#1275).
-pub const POSTURE_TIGHTENED: &str = "stopped: this workspace's mission now ships nothing, and this stage started \
+pub const POSTURE_TIGHTENED: &str = "stopped: this Routine's run now ships nothing, as its workspace's mission has it, and this stage started \
      without its checks; the run is paused, and its next drive meets them";
 
 pub struct Orchestrator {
@@ -1152,6 +1152,48 @@ impl Orchestrator {
         }
     }
 
+    /// Best-effort: keep the worktree as the stage's attempt left it (#1921),
+    /// for a later start that continues its session to compare with. A
+    /// capture that fails keeps none, so that start can't tell. Off the async
+    /// worker, as the comparison is: on a large worktree Git takes seconds.
+    async fn keep_parked_snapshot(&self, run: &crate::db::RunRow, stage_id: &str) {
+        let Ok(ws) = self.workspace_path(run) else { return };
+        let capture = tokio::task::spawn_blocking(move || crate::orchestrator::git_baseline::capture_baseline(&ws));
+        let snapshot = capture.await.unwrap_or(Ok(None)).unwrap_or_else(|e| {
+            tracing::warn!(stage_id = %stage_id, "parked snapshot capture failed: {e}");
+            None
+        });
+        let _ = self.db.lock().set_stage_parked_snapshot(stage_id, snapshot.as_deref());
+    }
+
+    /// How the worktree compares with when the stage's session stopped, for
+    /// a start that `continues` it (#1921): `changed` when a file differs (the
+    /// director edited one while it waited, say), so the checks it ran
+    /// before don't read as current; `unknown` when that can't be told; and
+    /// `None` when nothing changed. Any start uses the snapshot up: an attempt
+    /// that keeps none of its own leaves no older one to compare with.
+    async fn worktree_since_park(&self, run: &crate::db::RunRow, stage_id: &str, continues: bool) -> Option<&'static str> {
+        use crate::orchestrator::git_baseline::{changed_since, has_no_head};
+        let parked = self.db.lock().get_stage_parked_snapshot(stage_id).ok().flatten();
+        let _ = self.db.lock().set_stage_parked_snapshot(stage_id, None);
+        if !continues {
+            return None;
+        }
+        let Ok(ws) = self.workspace_path(run) else { return Some("unknown") };
+        let compare = move || match parked {
+            Some(parked) => changed_since(&ws, &parked).ok().map(|files| !files.is_empty()),
+            // None was kept: a folder git can't snapshot (no commit yet) is
+            // read as before. Otherwise it can't be told, which outdates
+            // nothing when there was no pass to keep it for.
+            None => has_no_head(&ws).then_some(false),
+        };
+        match tokio::task::spawn_blocking(compare).await.ok().flatten() {
+            Some(false) => None,
+            Some(true) => Some("changed"),
+            None => Some("unknown"),
+        }
+    }
+
     /// Append a notice entry to a stage's work journal, persisted AND emitted
     /// live — the shared shape for orchestration decisions that must explain
     /// themselves in the journal (gate fallbacks, escalations, loop events).
@@ -1702,10 +1744,12 @@ impl Orchestrator {
         );
         // Reset any prior live log for this stage (re-runs reuse the same id).
         // The stored marker keeps whether the session goes on, for the
-        // stage's evidence (#1483).
+        // stage's evidence (#1483), and whether the worktree changed while
+        // it waited (#1921).
+        let worktree = self.worktree_since_park(run, &stage.id, continues).await;
         self.events.emit(
             crate::orchestrator::live::RUN_LOG_EVENT,
-            serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true, "resumed": continues }),
+            serde_json::json!({ "runId": run.id, "stageId": stage.id, "reset": true, "resumed": continues, "worktree": worktree }),
         );
         self.emit_run_update(&run.id);
 
@@ -1746,15 +1790,18 @@ impl Orchestrator {
         let run_result: AppResult<StageOutcome> = async {
             let workspace_path = self.workspace_path(run)?;
             // Re-derive the mission's isolation from the DB every stage (no cached
-            // cross-process state — the detached worker gets it too). A `readonly`
-            // mission (review/probe) is read-only-by-construction: the sandbox is
-            // forced on with temp-only write roots regardless of its exec choice.
-            let mission = self.db.lock().active_mission_for_workspace(&run.workspace_id)?;
-            // A mission that ships nothing (#1238): its CLI stages start
-            // behind the process barrier. A First build ships nothing too
-            // (#1318), whatever its mission.
-            let ships_nothing =
-                first_build.is_some() || mission.as_ref().is_some_and(|m| crate::mission::ships_nothing(&m.intent, &m.git_isolation));
+            // cross-process state — the detached worker gets it too). What the
+            // run is held to comes from the run (#2155): a First build ships
+            // nothing (#1318), and so does a Routine's run in a mission that
+            // reports instead of delivering, or is confined read-only in a
+            // read-only one. A run a person started is held to neither.
+            let (mission, git_isolation, held) = {
+                let db = self.db.lock();
+                let mission = db.active_mission_for_workspace(&run.workspace_id)?;
+                let git_isolation = crate::orchestrator::launch::run_git_isolation(&db, run, mission.as_ref())?;
+                (mission, git_isolation, crate::orchestrator::launch::run_ships_nothing(&db, run)?)
+            };
+            let ships_nothing = first_build.is_some() || held;
             // A First build runs API stages only, each on the tools bound to
             // the proven boundary. (A drive test's stand-in proof has none.)
             let first_build_tools = match first_build {
@@ -1790,10 +1837,6 @@ impl Orchestrator {
                     return Ok(cli_runner::failed_stage(&why));
                 }
             }
-            let git_isolation = mission
-                .as_ref()
-                .map(|m| m.git_isolation.clone())
-                .unwrap_or_else(|| "worktree".to_string());
             let exec_choice = mission
                 .map(|m| m.exec_isolation)
                 .unwrap_or_else(|| "none".to_string());
@@ -1817,7 +1860,7 @@ impl Orchestrator {
             let skills = crate::skills::referenced_skills(&workspace_path, &reference_text);
             // The MCP servers the stage chose (#1134), on an API stage the app
             // drives, started from the Settings configs pinned when the run
-            // was created. A read-only role or mission gets only read-only
+            // was created. A read-only role or run gets only read-only
             // tools. A Routine's run is known by the `routine_id` stamped at
             // dispatch, which outlives the Routine and its later fires.
             let mcp_servers = self.db.lock().get_stage_mcp_servers(&stage.id)?;
@@ -1835,8 +1878,8 @@ impl Orchestrator {
                             registry: Arc::clone(registry),
                             servers: mcp_servers,
                             pinned: Arc::new(self.db.lock().get_stage_mcp_pinned(&stage.id)?),
-                            // A mission that ships nothing offers only read-only
-                            // MCP tools too (#1275), as Talk calls only those.
+                            // A run that ships nothing offers only read-only MCP
+                            // tools too (#1275).
                             // So does a stage that runs as a reader because its
                             // servers' tools were all marked read-only (#1956):
                             // a server that lists a writing tool since can't
@@ -1971,6 +2014,12 @@ impl Orchestrator {
         let rows = self.db.lock().list_stage_log(&stage.id).unwrap_or_default();
         let entries = crate::orchestrator::evidence::current_attempt(&rows);
         let evidence = crate::orchestrator::evidence::from_journal(&entries, &outcome.artifact.kind, &outcome.artifact.text);
+        // The worktree as it stops, which a start that continues the session
+        // compares with (#1921). Only for a pass that an edit would outdate:
+        // on a large repository a snapshot takes seconds.
+        if evidence.holds_a_pass() {
+            self.keep_parked_snapshot(run, &stage.id).await;
+        }
         let evidence = (!evidence.is_empty()).then(|| serde_json::to_string(&evidence).ok()).flatten();
         let _ = self.db.lock().set_run_stage_evidence(&stage.id, evidence.as_deref());
         // Part of the spend is unknown even if the stage finished (a failed
@@ -2664,7 +2713,7 @@ impl Orchestrator {
         let rows = self.db.lock().list_run_stages(&run.id).unwrap_or_default();
         let Some(baseline) = rows.into_iter().find(|s| s.id == first.id).and_then(|s| s.baseline_commit) else { return };
         let mut others = git_baseline::changed_since(&ws, &baseline).unwrap_or_default();
-        others.retain(|f| !reported.contains(&f.to_lowercase()));
+        others.retain(|f| !reported.contains(&parallel::file_key(f)));
         if !others.is_empty() {
             for s in writers {
                 self.journal_notice(&run.id, &s.id, &parallel::unreported_line(&others));
@@ -2699,9 +2748,8 @@ impl Orchestrator {
 
     /// The batches of one drive ([`Self::drive_inner`]), until `stop` or a park.
     async fn drive_batches(&self, run_id: &str, mut skip_budget_once: bool, stop: &stop::DriveStop) -> AppResult<RunStatus> {
-        // In a mission that ships nothing a crew drives only when every
-        // stage can (#1275: no Codex stage, no action role), whatever started
-        // the drive.
+        // A run that ships nothing drives only when every stage can (#1275:
+        // no Codex stage, no action role), whatever started the drive.
         crate::orchestrator::launch::refuse_in_ship_nothing(&self.db, run_id)?;
         let run0 = self
             .db
@@ -2917,13 +2965,13 @@ impl Orchestrator {
             // ONE stop flag for the whole drive: "Stop" stops everything the
             // run currently has in flight, and what would follow it.
             let cancel = Arc::clone(&stop.flag);
-            // A batch launched outside the ship-nothing posture is stopped if
-            // the workspace's mission comes to ship nothing while it runs
-            // (#1275): its stages carry none of the posture's gates, so the
-            // run pauses for recovery and its next drive meets them.
+            // A Routine's batch launched outside the ship-nothing posture is
+            // stopped if the workspace's mission comes to hold it while it
+            // runs (#1275): its stages carry none of the posture's gates, so
+            // the run pauses for recovery and its next drive meets them.
             let tightened = Arc::clone(&stop.tightened);
             // A First build's stages already ship nothing (#1318).
-            let watch = if first_build.is_some() { None } else { self.watch_posture(&run.workspace_id, &cancel, &tightened) };
+            let watch = if first_build.is_some() { None } else { self.watch_posture(&run, &cancel, &tightened) };
             // HEAD as the batch starts, to record the commits its stages
             // make (#1425), an abort mid-batch included.
             let head_at_start = self.head_at_batch_start(&run);
@@ -3949,8 +3997,8 @@ impl Orchestrator {
                 "this run is executing in the background — stop it first".into(),
             ));
         }
-        // A re-run that would put the stage on Codex in a mission that ships
-        // nothing (#1275).
+        // A re-run that would put a stage on Codex in a Routine's run that
+        // ships nothing (#1275).
         crate::orchestrator::launch::refuse_edit_in_ship_nothing(&self.db, run_id, stage_id, patch.and_then(|p| p.agent_model.as_deref()))?;
         let guard =
             self.claim_active(run_id, "this run is executing — stop the current stage first")?;
@@ -4119,23 +4167,27 @@ impl Orchestrator {
         self.director_pauses.lock().insert(run_id.to_string());
     }
 
-    /// While a batch launched outside the ship-nothing posture runs, check
-    /// every [`POSTURE_WATCH_SECS`] whether workspace `workspace_id`'s
-    /// mission has come to ship nothing (#1275); if it has, raise the batch's
-    /// `cancel` flag, as Stop does, and `tightened`. `None` when the batch
-    /// launched in the posture already. The caller aborts the task once the
-    /// batch is done. Runs in the app and in the detached worker alike.
+    /// While a batch of a Routine's run launched outside the ship-nothing
+    /// posture runs, check every [`POSTURE_WATCH_SECS`] whether its workspace's
+    /// mission has come to hold it (#1275, `launch::routines_ship_nothing`); if
+    /// it has, raise the batch's `cancel` flag, as Stop does, and `tightened`.
+    /// `None` when the batch launched in the posture already, and for a run a
+    /// person started, which no mission holds (#2155). The caller aborts the
+    /// task once the batch is done. Runs in the app and in the detached worker
+    /// alike.
     fn watch_posture(
         &self,
-        workspace_id: &str,
+        run: &crate::db::RunRow,
         cancel: &Arc<std::sync::atomic::AtomicBool>,
         tightened: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let ships = |db: &Mutex<Db>, ws: &str| crate::permissions::mission_ships_nothing(&db.lock().active_mission_for_workspace(ws));
-        if ships(&self.db, workspace_id) {
+        let ships = |db: &Mutex<Db>, ws: &str| crate::orchestrator::launch::routines_ship_nothing(&db.lock(), ws);
+        // A stamp that can't be read is watched as a Routine's.
+        let routine = self.db.lock().run_routine_id(&run.id).map_or(true, |id| id.is_some());
+        if !routine || ships(&self.db, &run.workspace_id) {
             return None;
         }
-        let (db, ws, cancel, tightened) = (Arc::clone(&self.db), workspace_id.to_string(), Arc::clone(cancel), Arc::clone(tightened));
+        let (db, ws, cancel, tightened) = (Arc::clone(&self.db), run.workspace_id.clone(), Arc::clone(cancel), Arc::clone(tightened));
         Some(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(POSTURE_WATCH_SECS)).await;

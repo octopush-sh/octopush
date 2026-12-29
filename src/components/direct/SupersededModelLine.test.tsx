@@ -81,9 +81,12 @@ describe("SupersededModelLine", () => {
       stage(0, "claude-fable-5-1"),
       stage(1, "claude-sonnet-5-5", { escalateModel: "claude-fable-5-1" }),
     ]);
+    ipcMock.listPipelines.mockResolvedValue([p]);
     render(<SupersededModelLine pipeline={p} onSwitched={onSwitched} />);
     fireEvent.click(screen.getByRole("button", { name: "Switch this crew" }));
     await waitFor(() => expect(onSwitched).toHaveBeenCalledWith("p", "claude-fable-5-1", "claude-fable-5-2"));
+    // Read again before the save; unchanged, so it goes through.
+    expect(ipcMock.listPipelines).toHaveBeenCalled();
     expect(ipcMock.savePipeline).toHaveBeenCalledTimes(1);
     const draft = ipcMock.savePipeline.mock.calls[0][0];
     expect(draft.pipelineId).toBe("p");
@@ -93,6 +96,7 @@ describe("SupersededModelLine", () => {
 
   it("a builtin is forked and the new crew reported", async () => {
     ipcMock.savePipeline.mockResolvedValue("fork-1");
+    ipcMock.listPipelines.mockResolvedValue([crew("b", [stage(0, "claude-fable-5-1")], true)]);
     const onSwitched = vi.fn();
     render(<SupersededModelLine pipeline={crew("b", [stage(0, "claude-fable-5-1")], true)} onSwitched={onSwitched} />);
     fireEvent.click(screen.getByRole("button", { name: "Switch this crew" }));
@@ -102,6 +106,7 @@ describe("SupersededModelLine", () => {
 
   it("a refused save says so and keeps the offer", async () => {
     ipcMock.savePipeline.mockRejectedValue(new Error("other: a stage needs a model"));
+    ipcMock.listPipelines.mockResolvedValue([crew("p", [stage(0, "claude-fable-5-1")])]);
     const onSwitched = vi.fn();
     render(<SupersededModelLine pipeline={crew("p", [stage(0, "claude-fable-5-1")])} onSwitched={onSwitched} />);
     fireEvent.click(screen.getByRole("button", { name: "Switch this crew" }));
@@ -110,6 +115,24 @@ describe("SupersededModelLine", () => {
     ));
     expect(onSwitched).not.toHaveBeenCalled();
     expect(screen.getByTestId("pipeline-model-superseded")).toBeInTheDocument();
+  });
+
+  it("writes nothing over a crew changed or deleted since the launcher read it", async () => {
+    for (const [list, body] of [
+      [[crew("p", [stage(0, "claude-fable-5-1", { id: "resaved", maxIterations: 40 })])], "This crew changed since the launcher read it. Check it and switch it again."],
+      [[], "This crew was deleted since the launcher read it."],
+    ] as const) {
+      vi.clearAllMocks();
+      ipcMock.listPipelines.mockResolvedValue(list);
+      const onSwitched = vi.fn();
+      const { unmount } = render(<SupersededModelLine pipeline={crew("p", [stage(0, "claude-fable-5-1")])} onSwitched={onSwitched} />);
+      fireEvent.click(screen.getByRole("button", { name: "Switch this crew" }));
+      await waitFor(() => expect(toastMock.pushToast).toHaveBeenCalledWith({ level: "error", title: "Couldn't switch this crew", body }));
+      expect(ipcMock.savePipeline).not.toHaveBeenCalled();
+      expect(onSwitched).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.getByRole("button", { name: "Switch this crew" })).toBeEnabled());
+      unmount();
+    }
   });
 
   it("Keep 5.1 dismisses it for that pipeline only, and saves nothing", () => {

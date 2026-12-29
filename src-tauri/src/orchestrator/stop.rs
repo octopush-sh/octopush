@@ -20,8 +20,8 @@ use crate::orchestrator::Orchestrator;
 /// The journal line of a stage a stopped drive left waiting, not started.
 pub const STOPPED_BEFORE_START: &str = "stopped by the director; this stage waits and starts when you approve it";
 
-/// The same when the workspace's mission came to ship nothing (#1275).
-const TIGHTENED_BEFORE_START: &str = "paused: this workspace's mission now ships nothing; approve this stage to start it with those checks";
+/// The same when its workspace's mission came to hold a Routine's run (#1275).
+const TIGHTENED_BEFORE_START: &str = "paused: this Routine's run now ships nothing; approve this stage to start it with those checks";
 
 /// How long [`Orchestrator::stop_run`] waits for a detached worker to take a
 /// Stop. It polls every second, so a live one is well inside this.
