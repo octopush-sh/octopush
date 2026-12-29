@@ -1003,6 +1003,12 @@ pub(crate) struct PlanLimitWatch {
     fed: bool,
     /// The CLI wrote its own sign-in failure (`error: "authentication_failed"`).
     auth_failed: bool,
+    /// The stage's own `result` came, and no turn began after it.
+    result_seen: bool,
+    /// Rate-limit events that came after that `result` (#2007): a limit
+    /// reported after the answer didn't stop the turn. They count only once
+    /// another turn begins (background work the CLI picks up).
+    after_result: Vec<Value>,
 }
 
 impl PlanLimitWatch {
@@ -1014,6 +1020,24 @@ impl PlanLimitWatch {
             return;
         }
         self.fed = true;
+        match v.get("type").and_then(Value::as_str) {
+            Some("result") => {
+                self.result_seen = true;
+                self.after_result.clear();
+                return;
+            }
+            Some("rate_limit_event") if self.result_seen => {
+                self.after_result.push(v.clone());
+                return;
+            }
+            Some("assistant") | Some("user") if self.result_seen => {
+                self.result_seen = false;
+                for late in std::mem::take(&mut self.after_result) {
+                    self.observe(&late);
+                }
+            }
+            _ => {}
+        }
         let windows = plan_windows_from_stream_event(v);
         if !windows.is_empty() {
             // A rate-limit event: the rejection is the last one only if this
@@ -7188,6 +7212,15 @@ impl CliRunner {
         };
 
         let result_line = result_line.map(|line| answers.lock().line.clone().unwrap_or(line));
+        // Claude Code before 2.1.354 exits 1 when a usage-limit update comes
+        // after its answer (#2007): the stage finished, so the exit doesn't count.
+        let late_exit = !exit_success
+            && matches!(dialect, CliDialect::Claude)
+            && result_line.as_deref().is_some_and(|line| exited_after_answer(line, &stderr_out));
+        if late_exit {
+            emitter.notice(&exited_after_answer_note(cli_version.as_ref().and_then(|v| v.version.as_deref())));
+        }
+        let exit_success = exit_success || late_exit;
         // The answer came before the results of work that was still running.
         let cut = result_line.as_ref().and_then(|_| background.lock().cut(salvaged, timeout_kind.is_some(), &stderr_out));
         if let Some(what) = cut {
@@ -7876,6 +7909,42 @@ pub(crate) fn stopped_stage(
 /// finished can lose its final `result` line and exit 0 (#1360).
 pub const CLAUDE_LOST_OUTPUT_FIX: &str = "2.1.333";
 
+/// The first Claude Code release whose `claude -p` exits 0 when a usage-limit
+/// update arrives after the run's `result`. Before it, such a run wrote
+/// [`NO_MESSAGES_RETURNED`] to stderr and exited 1 (#2007).
+pub const CLAUDE_LATE_LIMIT_EXIT_FIX: &str = "2.1.354";
+
+/// What Claude Code before [`CLAUDE_LATE_LIMIT_EXIT_FIX`] writes to stderr
+/// when it exits 1 after its answer.
+pub const NO_MESSAGES_RETURNED: &str = "No messages returned from query";
+
+/// The journal's note on a stage whose CLI exited 1 after its answer.
+pub const EXITED_AFTER_ANSWER: &str = "Claude Code exited 1 after its answer";
+
+/// [`EXITED_AFTER_ANSWER`], naming the fix only when `cli_version` is known
+/// to be older than [`CLAUDE_LATE_LIMIT_EXIT_FIX`]. Pure.
+pub(crate) fn exited_after_answer_note(cli_version: Option<&str>) -> String {
+    let old = cli_version.is_some_and(|v| crate::agent_adapter::version_below(v, CLAUDE_LATE_LIMIT_EXIT_FIX));
+    if old {
+        format!("{EXITED_AFTER_ANSWER} (fixed in {CLAUDE_LATE_LIMIT_EXIT_FIX})")
+    } else {
+        EXITED_AFTER_ANSWER.to_string()
+    }
+}
+
+/// True when a Claude stage that exited non-zero had already given its
+/// answer: its `result` is a success with text, and stderr carries
+/// [`NO_MESSAGES_RETURNED`]. The answer stands; the exit code doesn't. Pure.
+pub(crate) fn exited_after_answer(result_line: &str, stderr: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(result_line.trim()) else {
+        return false;
+    };
+    v.get("subtype").and_then(Value::as_str) == Some("success")
+        && v.get("is_error").and_then(Value::as_bool) == Some(false)
+        && v.get("result").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty())
+        && stderr.contains(NO_MESSAGES_RETURNED)
+}
+
 /// The start of the error of a Claude stage that exited 0 with no `result`
 /// line on a CLI before [`CLAUDE_LOST_OUTPUT_FIX`]; `stageHalt.ts` reads it.
 pub const OUTPUT_LOST: &str = "Claude Code finished but its last output was lost";
@@ -8154,3 +8223,6 @@ mod model_rule_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod late_limit_tests;
