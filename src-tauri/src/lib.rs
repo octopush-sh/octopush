@@ -541,6 +541,8 @@ pub fn run() {
             commands::pr_draft_context,
             commands::create_pull_request,
             commands::ensure_pr_branch,
+            commands::freshest_branch,
+            commands::pull_request_state,
             // Workspace-wide file & text search
             commands::list_workspace_files,
             commands::search_workspace_text,

@@ -1058,6 +1058,7 @@ import type {
   BudgetStatus,
   BranchList,
   BranchPr,
+  FreshBranch,
   MergedArchive,
   MergedWorkspace,
   EditorChoice,
@@ -2303,10 +2304,17 @@ export const ipc = {
   retargetPullRequest: (workspacePath: string, number: number, base: string) =>
     invoke<void>("retarget_pull_request", { workspacePath, number, base }),
 
-  /** Fetch a PR's head ref as a local branch (no-op if it already exists),
-   *  so it can serve as the base of a new workspace. */
+  /** Fetch a PR's head as it is now and return the branch that has it, for a
+   *  new workspace to start from. Never moves a branch that is already here. */
   ensurePrBranch: (path: string, number: number, headRefName: string) =>
-    invoke<void>("ensure_pr_branch", { path, number, headRefName }),
+    invoke<string>("ensure_pr_branch", { path, number, headRefName }),
+  /** The first of `branches`, or a later one that has all its commits and
+   *  more, and whether it has `commit`. Reads this Mac only. */
+  freshestBranch: (path: string, branches: string[], commit: string | null) =>
+    invoke<FreshBranch>("freshest_branch", { path, branches, commit }),
+  /** Where a PR stands on GitHub now. */
+  pullRequestState: (path: string, number: number) =>
+    invoke<"open" | "closed" | "merged" | "missing">("pull_request_state", { path, number }),
 
   // ─── Test runner ──────────────────────────────────────────────
   runTestCommand: (workspacePath: string, command: string) =>

@@ -3827,7 +3827,7 @@ mod pr_state_tests {
     fn parse_open_pr_list_maps_branch_and_normalises_state() {
         use crate::commands::parse_open_pr_list;
         let json = serde_json::json!([
-            { "number": 7, "title": "Feat", "url": "https://x/7", "state": "OPEN", "isDraft": false, "headRefName": "feat/a" },
+            { "number": 7, "title": "Feat", "url": "https://x/7", "state": "OPEN", "isDraft": false, "headRefName": "feat/a", "headRefOid": "abc123" },
             { "number": 8, "title": "WIP",  "url": "https://x/8", "state": "OPEN", "isDraft": true,  "headRefName": "feat/b" },
             { "number": 9, "title": "no-branch", "url": "https://x/9", "state": "OPEN", "isDraft": false }
         ]);
@@ -3836,6 +3836,7 @@ mod pr_state_tests {
         assert_eq!(out[0].branch, "feat/a");
         assert_eq!(out[0].pr.number, 7);
         assert_eq!(out[1].branch, "feat/b");
+        assert_eq!((out[0].head.as_deref(), out[1].head.as_deref()), (Some("abc123"), None));
     }
 
     #[test]
@@ -21295,22 +21296,150 @@ mod workspace_from_pr_tests {
         assert!(!dir.path().join("PWNED").exists());
     }
 
-    #[test]
-    fn ensure_pr_branch_skips_the_fetch_when_the_branch_exists_locally() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::git_ops::init_repo(dir.path()).unwrap();
-        crate::git_ops::ensure_initial_commit(dir.path()).unwrap();
-        let base = crate::git_ops::default_branch(dir.path()).unwrap().unwrap();
-        crate::git_ops::create_branch(dir.path(), "feat/already-here", &base).unwrap();
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=sample", "-c", "user.email=sample@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
 
-        // No `origin` remote exists, so a real fetch would fail — succeeding
-        // proves the local-branch short-circuit kicked in.
-        tauri::async_runtime::block_on(crate::commands::ensure_pr_branch(
-            dir.path().to_string_lossy().into(),
-            5,
-            "feat/already-here".into(),
-        ))
-        .unwrap();
+    fn commit(dir: &std::path::Path, text: &str) -> String {
+        std::fs::write(dir.join("a.txt"), text).unwrap();
+        git(dir, &["add", "a.txt"]);
+        git(dir, &["commit", "-q", "-m", text]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// A pull request's author (`theirs`) and the person's checkout (`mine`)
+    /// of one remote, which serves the pull request's head as GitHub does.
+    struct Remote {
+        _dir: tempfile::TempDir,
+        origin: std::path::PathBuf,
+        theirs: std::path::PathBuf,
+        mine: std::path::PathBuf,
+    }
+
+    impl Remote {
+        fn new() -> Remote {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, theirs, mine) = (dir.path().join("origin.git"), dir.path().join("theirs"), dir.path().join("mine"));
+            git(dir.path(), &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+            git(dir.path(), &["clone", "-q", "origin.git", "theirs"]);
+            git(&theirs, &["checkout", "-q", "-B", "main"]);
+            commit(&theirs, "first");
+            git(&theirs, &["push", "-q", "origin", "main"]);
+            git(dir.path(), &["clone", "-q", "origin.git", "mine"]);
+            Remote { _dir: dir, origin, theirs, mine }
+        }
+        /// One more commit on the pull request; pushed to the remote's own
+        /// branch too, unless it comes from a fork.
+        fn push_pr(&self, branch: &str, text: &str, fork: bool) -> String {
+            let on = format!("their-{branch}");
+            if git(&self.theirs, &["branch", "--show-current"]) != on {
+                git(&self.theirs, &["checkout", "-q", "-B", &on]);
+            }
+            let head = commit(&self.theirs, text);
+            git(&self.theirs, &["push", "-q", "origin", "+HEAD:refs/pull/42/head"]);
+            if !fork {
+                git(&self.theirs, &["push", "-q", "origin", &format!("+HEAD:refs/heads/{branch}")]);
+            }
+            head
+        }
+        fn pick(&self, branch: &str) -> crate::error::AppResult<String> {
+            tauri::async_runtime::block_on(crate::commands::ensure_pr_branch(self.mine.to_string_lossy().into(), 42, branch.into()))
+        }
+        fn tip(&self, name: &str) -> String {
+            git(&self.mine, &["rev-parse", name])
+        }
+    }
+
+    /// Picked again after a fix, a pull request starts from the fix, and the
+    /// branch the first pick made stays where it was.
+    #[test]
+    fn a_pull_request_picked_again_starts_from_its_new_head() {
+        let r = Remote::new();
+        let first = r.push_pr("ENG-42-sign-in", "try", false);
+        assert_eq!(r.pick("ENG-42-sign-in").unwrap(), "ENG-42-sign-in");
+        assert_eq!(r.pick("ENG-42-sign-in").unwrap(), "ENG-42-sign-in", "nothing new");
+        let fixed = r.push_pr("ENG-42-sign-in", "fix", false);
+        assert_eq!(r.pick("ENG-42-sign-in").unwrap(), "origin/ENG-42-sign-in");
+        assert_eq!((r.tip("origin/ENG-42-sign-in"), r.tip("refs/heads/ENG-42-sign-in")), (fixed, first));
+        // A branch of the person's that has the head and more is what they pick.
+        git(&r.mine, &["branch", "-f", "ENG-42-sign-in", "origin/ENG-42-sign-in"]);
+        git(&r.mine, &["checkout", "-q", "ENG-42-sign-in"]);
+        commit(&r.mine, "mine");
+        assert_eq!(r.pick("ENG-42-sign-in").unwrap(), "ENG-42-sign-in");
+    }
+
+    /// A fork's pull request can come from its `main`: the person's own never
+    /// moves for it, checked out or not.
+    #[test]
+    fn a_forks_pull_request_never_moves_a_branch_of_its_name() {
+        let r = Remote::new();
+        let head = r.push_pr("main", "from a fork", true);
+        git(&r.mine, &["checkout", "-q", "-b", "elsewhere"]);
+        let before = r.tip("refs/heads/main");
+        assert_eq!(r.pick("main").unwrap(), "pr/42");
+        assert_eq!((r.tip("pr/42"), r.tip("refs/heads/main")), (head, before));
+        let fixed = r.push_pr("main", "fixed", true);
+        assert_eq!(r.pick("main").unwrap(), "pr/42");
+        assert_eq!(r.tip("pr/42"), fixed);
+        // One that can't be brought to the head is never passed off as it.
+        git(&r.mine, &["checkout", "-q", "pr/42"]);
+        r.push_pr("main", "once more", true);
+        let err = r.pick("main").unwrap_err().to_string();
+        assert!(err.contains("fetching the head of PR #42 failed"), "{err}");
+    }
+
+    #[test]
+    fn a_pull_request_that_cant_be_fetched_is_an_error_even_with_its_branch_here() {
+        let r = Remote::new();
+        r.push_pr("feat/x", "try", false);
+        r.pick("feat/x").unwrap();
+        std::fs::remove_dir_all(&r.origin).unwrap();
+        assert!(r.pick("feat/x").unwrap_err().to_string().contains("fetching the head of PR #42 failed"));
+    }
+
+    #[test]
+    fn freshest_branch_prefers_the_one_that_has_all_of_the_first_and_more() {
+        let r = Remote::new();
+        let first = r.push_pr("ENG-42-x", "try", false);
+        r.pick("ENG-42-x").unwrap();
+        let fresh = |names: &[&str], commit: Option<&str>| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let f = crate::git_ops::freshest_branch(&r.mine, &names, commit).unwrap();
+            (f.branch, f.has_commit)
+        };
+        let both = ["ENG-42-x", "origin/ENG-42-x"];
+        git(&r.mine, &["fetch", "-q"]);
+        assert_eq!(fresh(&both, Some(&first)), ("ENG-42-x".into(), Some(true)), "the same commit: the first");
+        let fixed = r.push_pr("ENG-42-x", "fix", false);
+        assert_eq!(fresh(&both, Some(&fixed)), ("ENG-42-x".into(), Some(false)), "not fetched: known not to have it");
+        git(&r.mine, &["fetch", "-q"]);
+        assert_eq!(fresh(&both, Some(&fixed)), ("origin/ENG-42-x".into(), Some(true)));
+        assert_eq!(fresh(&["origin/ENG-42-x", "ENG-42-x"], None), ("origin/ENG-42-x".into(), None));
+        // They went separate ways: nothing local can tell, so the order stands.
+        git(&r.mine, &["checkout", "-q", "ENG-42-x"]);
+        commit(&r.mine, "mine");
+        assert_eq!(fresh(&both, None), ("ENG-42-x".into(), None));
+        assert_eq!(fresh(&["ENG-42-x", "origin/gone"], None).0, "ENG-42-x");
+        assert!(crate::git_ops::freshest_branch(&r.mine, &[], None).is_err());
+    }
+
+    #[test]
+    fn a_pull_requests_state_is_ghs_last_line() {
+        use crate::{commands::pr_state_from, error::AppError};
+        for (said, state) in [("OPEN\n", "open"), ("Welcome\nMERGED\n", "merged"), ("CLOSED", "closed")] {
+            assert_eq!(pr_state_from(Ok(said.into())).unwrap(), state);
+        }
+        assert!(pr_state_from(Ok("Welcome\n".into())).is_err());
+        let gh = |said: &str| pr_state_from(Err(AppError::Other(format!("GitHub CLI not available: {said}"))));
+        assert_eq!(gh("GraphQL: Could not resolve to a PullRequest with the number of 42.").unwrap(), "missing");
+        assert!(gh("not signed in").is_err(), "not known is not gone");
     }
 
     #[test]
@@ -21318,6 +21447,8 @@ mod workspace_from_pr_tests {
         let lib = include_str!("lib.rs");
         assert!(lib.contains("commands::list_prs"));
         assert!(lib.contains("commands::ensure_pr_branch"));
+        assert!(lib.contains("commands::freshest_branch"));
+        assert!(lib.contains("commands::pull_request_state"));
     }
 }
 

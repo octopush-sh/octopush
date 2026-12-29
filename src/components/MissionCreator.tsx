@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -24,7 +24,7 @@ import type { OptionItem } from "./controls/OptionList";
 import { Selector } from "./controls/Selector";
 import { Switch } from "./controls/Switch";
 import { factTriggerClass } from "./genesis/Fact";
-import type { PrInfo, ShareSpec } from "../lib/types";
+import type { BranchPr, PrInfo, ShareSpec } from "../lib/types";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { useWorkspaceStore } from "../stores/workspaceStore";
@@ -41,7 +41,7 @@ import { SETUP_FIELD_ROWS, conductorSourceLine, wantsConductorPrefill } from "..
 import { type ShareRow, sameSpec, setupInstallWarning, shareRows, specFromRows } from "../lib/shareWithMissions";
 import { prefersReducedMotion } from "../lib/motion";
 import { scriptSummary } from "../lib/setupSummary";
-import { ticketBranch } from "../lib/ticketBranch";
+import { headName, remoteCopies, ticketBranch } from "../lib/ticketBranch";
 import { testBrief } from "../lib/testBrief";
 import { useChatStore } from "../stores/chatStore";
 import { useProjectStore } from "../stores/projectStore";
@@ -125,8 +125,8 @@ const EXEC_OPTIONS: OptionItem<ExecIsolation>[] = [
   { value: "none", label: "this Mac", help: "The agent runs with your normal permissions. The default." },
 ];
 
-/** How long Begin does nothing once a repo's own script is on screen: longer
- *  than a double click. */
+/** How long Begin does nothing once something that took it back is on screen:
+ *  longer than a double click. */
 const READ_MOMENT_MS = 1000;
 
 /** The sheet's text field (spec §3.6): 34px, the control edge, the ground. */
@@ -164,11 +164,18 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   const [pickedBase, setPickedBase] = useState<string | null>(null);
   /** Explicit branch name typed by the user. null = follow the task slug. */
   const [branchOverride, setBranchOverride] = useState<string | null>(null);
-  /** The pull request this mission starts from, if any: its head is the base. */
-  const [fromPr, setFromPr] = useState<PrInfo | null>(null);
+  /** The pull request this mission starts from, if any, and the branch that
+   *  has its head: the base. */
+  const [fromPr, setFromPr] = useState<{ pr: PrInfo; head: string } | null>(null);
   /** The pull request whose head is being fetched. */
   const [fetchingPr, setFetchingPr] = useState<PrInfo | null>(null);
   const [prError, setPrError] = useState<string | null>(null);
+  /** The linked ticket's branch on this Mac, and the open pull request that
+   *  has it or newer commits, as the rail's last read left them. `stale`: the
+   *  branch here is missing commits of that pull request. */
+  const [ticketsBranch, setTicketsBranch] = useState<{ branch: string | null; pr: BranchPr | null; stale: boolean }>({ branch: null, pr: null, stale: false });
+  /** That pull request turned out not to be open any more. */
+  const [gonePr, setGonePr] = useState<string | null>(null);
   /** Execution isolation — free security: sandbox confines the agent's writes. */
   const [execIsolation, setExecIsolation] = useState<ExecIsolation>("none");
 
@@ -186,12 +193,21 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
    *  a Begin of its own: the repo's setup script, or a pull request that
    *  couldn't be fetched. */
   const heldRef = useRef<"script" | "pr" | null>(null);
+  /** Begin was pressed before the branches were read, so a line under From
+   *  that comes with them is news. */
+  const pressedUnreadRef = useRef(false);
   /** Begin was held for the repo's script, which then takes the focus. */
   const [heldForScript, setHeldForScript] = useState(false);
-  /** Begin does nothing before this time (`performance.now`): Infinity from
-   *  when the repo's script comes in until it is on screen, then a moment
-   *  more, so the second press of a double click never passes it unread. */
-  const readUntilRef = useRef(0);
+  /** Begin does nothing, and looks it, from when the repo's script comes in
+   *  until it is on screen (`unshown`), and for a moment after it or a line
+   *  under From takes a Begin back, so the second press of a double click
+   *  never passes what it has just said. */
+  const [settling, setSettling] = useState<"unshown" | "script" | "note" | null>(null);
+  useEffect(() => {
+    if (settling !== "script" && settling !== "note") return;
+    const id = setTimeout(() => setSettling(null), READ_MOMENT_MS);
+    return () => clearTimeout(id);
+  }, [settling]);
   /** A Begin that waits was for what the sheet said when it was pressed: any
    *  change by the person takes it back, going back to the purpose included. */
   const edit =
@@ -221,7 +237,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
         // shown, not summed up, before it can run.
         setSetupOpen(true);
         heldRef.current = "script";
-        readUntilRef.current = Infinity;
+        setSettling("unshown");
       })
       .catch(() => {})
       .finally(() => {
@@ -251,13 +267,25 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
 
   /** The fetch the From row waits for; a base chosen meanwhile drops it. */
   const prFetchRef = useRef(0);
-  async function handlePickPr(pr: PrInfo) {
+  async function handlePickPr(pr: PrInfo, asLastRead = false) {
     const fetch = ++prFetchRef.current;
     setWaiting(false);
     setPrError(null);
+    setGonePr(null);
     setFetchingPr(pr);
+    let head: string;
     try {
-      await ipc.ensurePrBranch(projectPath, pr.number, pr.headRefName);
+      // The rail's last read may be old: a pull request that was open then is
+      // asked for again. One GitHub can't be asked about is fetched anyway.
+      const state = asLastRead ? await ipc.pullRequestState(projectPath, pr.number).catch(() => "open" as const) : "open";
+      if (fetch !== prFetchRef.current) return;
+      if (state !== "open") {
+        setFetchingPr(null);
+        setGonePr(state === "missing" ? `PR #${pr.number} isn't there any more` : `PR #${pr.number} is ${state} now`);
+        heldRef.current = "pr";
+        return;
+      }
+      head = await ipc.ensurePrBranch(projectPath, pr.number, pr.headRefName);
     } catch (e) {
       if (fetch !== prFetchRef.current) return;
       setFetchingPr(null);
@@ -267,39 +295,58 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     }
     if (fetch !== prFetchRef.current) return;
     setFetchingPr(null);
-    // The head ref now exists locally — offer it in the picker too.
-    setBranches((cur) => (cur.includes(pr.headRefName) ? cur : [...cur, pr.headRefName]));
+    // The branch is here now — offer it in the picker too.
+    const add = (cur: string[]) => (cur.includes(head) ? cur : [...cur, head]);
+    (head.startsWith("origin/") ? setRemoteBranches : setBranches)(add);
+    if (pr.number === ticketsBranch.pr?.pr.number) setTicketsBranch({ branch: head, pr: null, stale: false });
     setTask((cur) => (cur.trim() ? cur : pr.title));
-    setFromPr(pr);
+    setFromPr({ pr, head });
   }
 
   // Load local branches for the base picker. The repo default comes first.
   // On failure the picker degrades to a static label and creation still
   // works: an empty base lets the backend resolve the repo default.
   useEffect(() => {
-    ipc
-      .listBranches(projectPath)
-      .then((b) => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const b = await ipc.listBranches(projectPath);
+        const ticket = linkIssueKeyOnCreate ? await readTicketsBranch(linkIssueKeyOnCreate, b.local, b.remote) : null;
+        if (cancelled) return;
         setBranches(b.local);
         setRemoteBranches(b.remote);
+        if (ticket) setTicketsBranch(ticket);
         setBranchesRead("read");
-      })
-      .catch(() => setBranchesRead("failed"));
+      } catch {
+        if (!cancelled) setBranchesRead("failed");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [projectPath]);
+
+  /** The branch a ticket's work is on, from what this Mac already has: where
+   *  it is both here and on the remote, the one with the other's commits and
+   *  more. Nothing is asked of the network. */
+  async function readTicketsBranch(key: string, local: string[], remote: string[]) {
+    const prs = useWorkspaceStore.getState().openPrsByProject[projectId] ?? [];
+    const branch = ticketBranch(local, remote, key);
+    const wanted = branch ? headName(branch, local) : ticketBranch(prs.map((p) => p.branch), [], key);
+    const pr = prs.find((p) => p.branch === wanted) ?? null;
+    if (!branch) return { branch, pr, stale: false };
+    const copies = remoteCopies(branch, local, remote);
+    if (copies.length === 0 && !pr?.head) return { branch, pr, stale: false };
+    const fresh = await ipc.freshestBranch(projectPath, [branch, ...copies], pr?.head ?? null).catch(() => null);
+    return { branch: fresh?.branch ?? branch, pr, stale: fresh?.hasCommit === false };
+  }
 
   // Where the new branch starts: a pull request's head, else what the person
   // chose, else the ticket's own branch when testing it (a new branch is cut
   // from it, so it never moves), else the repo default.
-  const testBase = intent === "test" && linkIssueKeyOnCreate ? ticketBranch(branches, remoteBranches, linkIssueKeyOnCreate) : null;
-  const base = fromPr?.headRefName ?? pickedBase ?? testBase ?? branches[0] ?? null;
-  // A ticket to test with no branch here starts from the repo default, which
-  // isn't what a tester expects: the From row says so. The rail's last read of
-  // the open pull requests knows one whose branch was never fetched; nothing
-  // is asked of the network for it.
-  const testsDefault = intent === "test" && !!linkIssueKeyOnCreate && branchesRead === "read" && !testBase && !fromPr && !pickedBase && base !== null;
-  const openPrs = testsDefault ? useWorkspaceStore.getState().openPrsByProject[projectId] ?? [] : [];
-  const unfetched = testsDefault && linkIssueKeyOnCreate ? ticketBranch(openPrs.map((p) => p.branch), [], linkIssueKeyOnCreate) : null;
-  const unfetchedPr = openPrs.find((p) => p.branch === unfetched)?.pr ?? null;
+  const testing = intent === "test" ? linkIssueKeyOnCreate ?? null : null;
+  const testBase = testing ? ticketsBranch.branch : null;
+  const base = fromPr?.head ?? pickedBase ?? testBase ?? branches[0] ?? null;
 
   // Step 1's keyboard: 1–6 choose and go on, the arrows move the choice (and
   // the focus, when it is on a card: the cards are one radiogroup with one
@@ -362,22 +409,31 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     setStep(2);
   }
 
-  const fromNote =
-    branchesRead === "failed"
-      ? `Couldn't read this repo's branches. If ${branch} exists, the mission reuses it.`
-      : !testsDefault || branchCollides
-        ? null
-        : unfetchedPr
-          ? `${linkIssueKeyOnCreate}'s branch isn't fetched, so it starts from ${base}. Pick PR #${unfetchedPr.number} to start from it.`
-          : `No branch for ${linkIssueKeyOnCreate} here, so it starts from ${base}.`;
+  // What a tester wouldn't expect of where it starts, in one line under From.
+  // `pick`: the pull request that settles it, a click away.
+  const fromNote: { text: string; pick?: BranchPr } | null = (() => {
+    if (branchesRead === "failed") return { text: `Couldn't read this repo's branches. If ${branch} exists, the mission reuses it.` };
+    if (!testing || branchesRead !== "read" || fromPr || pickedBase || branchCollides || base === null) return null;
+    const pick = ticketsBranch.pr ?? undefined;
+    if (gonePr) return { text: `${gonePr}, so it still starts from ${base}.` };
+    if (testBase) return ticketsBranch.stale && pick ? { text: `${testBase} is missing commits of PR #${pick.pr.number}.`, pick } : null;
+    if (pick) return { text: `${testing}'s branch isn't fetched, so it starts from ${base}.`, pick };
+    return { text: `No branch named for ${testing} here, so it starts from ${base}.` };
+  })();
+  const fromNoteRef = useRef<HTMLDivElement>(null);
+  // Testing again: the last test keeps its branch and folder, and this one's
+  // name, on the row above, is the next.
+  const again = testing && branchOverride === null && branch !== suggested ? Number(branch.slice(suggested.length + 1)) : 0;
+  const lastTest = again === 2 ? suggested : again > 2 ? `${suggested}-${again - 1}` : null;
 
   // One create at a time: `creating` is state, so a second Return or click
   // that lands before the re-render would still read it false. The ref is set
   // the moment a create starts.
   const creatingRef = useRef(false);
   async function handleCreate() {
-    if (!taskValid || creatingRef.current || performance.now() < readUntilRef.current) return;
+    if (!taskValid || creatingRef.current || settling) return;
     heldRef.current = null;
+    pressedUnreadRef.current = branchesRead === "reading";
     setHeldForScript(false);
     // One click begins it, so it can come before the branches are read: the
     // mission would start from the wrong one. It begins once they are.
@@ -499,15 +555,29 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   createRef.current = handleCreate;
   useEffect(() => {
     if (!waiting) return;
-    if (heldRef.current) {
+    const news = pressedUnreadRef.current && fromNote !== null;
+    if (heldRef.current || news) {
+      pressedUnreadRef.current = false;
       setWaiting(false);
-      setHeldForScript(heldRef.current === "script");
+      if (heldRef.current === "script") {
+        setHeldForScript(true);
+        return;
+      }
+      setSettling("note");
+      requestAnimationFrame(() => fromNoteRef.current?.scrollIntoView?.({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" }));
       return;
     }
     if (!ready) return;
     setWaiting(false);
     void createRef.current();
-  }, [waiting, ready, conductorScript, prError]);
+  }, [waiting, ready, conductorScript, prError, gonePr, fromNote?.text]);
+
+  /** The pull request the line under From names. Its button goes away with the
+   *  click: the sheet keeps the focus, where Return begins. */
+  function pickNamedPr({ branch: headRefName, pr }: BranchPr) {
+    sheetRef.current?.focus({ preventScroll: true });
+    void handlePickPr({ number: pr.number, title: pr.title, headRefName, author: null }, true);
+  }
 
   // Return begins the mission from the Task and Branch fields, or with no
   // control focused; ⌘↵ from anywhere on the step, the setup script included.
@@ -520,7 +590,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     function onKey(e: KeyboardEvent) {
       if (e.key !== "Enter" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const begins = e.metaKey || e.ctrlKey || (!e.altKey && !e.shiftKey && returnBegins(e.target));
-      const intoTheScript = e.target instanceof HTMLTextAreaElement && performance.now() < readUntilRef.current;
+      const intoTheScript = e.target instanceof HTMLTextAreaElement && settling !== null;
       if (!begins && !intoTheScript) return;
       e.preventDefault();
       if (e.repeat || creatingRef.current) return;
@@ -528,7 +598,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [step]);
+  }, [step, settling]);
 
   // Changing step swaps the body (FadeSwap) and the footer's buttons: the
   // focused control goes away with them. Hold the focus on the sheet until
@@ -651,7 +721,13 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                   )}
                   <Row
                     label="Branch"
-                    below={branchCollides && <p className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>Branch exists — the workspace will reuse it</p>}
+                    below={
+                      branchCollides ? (
+                        <p className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>Branch exists — the workspace will reuse it</p>
+                      ) : (
+                        lastTest && <p className={`octo-rise-in ${ROW_NOTE} text-octo-mute`}>The last test stays on {lastTest}, as it was.</p>
+                      )
+                    }
                   >
                     <label className="group/branch flex min-w-0 cursor-text items-center">
                       <input
@@ -681,13 +757,25 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                   <Row
                     label="From"
                     below={
-                      prError ? (
-                        <p role="alert" className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>
-                          Could not fetch the pull request branch: {prError}
-                        </p>
-                      ) : (
-                        fromNote && <p className={`octo-rise-in ${ROW_NOTE} text-octo-mute`}>{fromNote}</p>
-                      )
+                      <>
+                        {prError && (
+                          <p role="alert" className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>
+                            Could not fetch the pull request branch: {prError}
+                          </p>
+                        )}
+                        <SaidNote ref={fromNoteRef} className="text-octo-mute">
+                          {fromNote && !prError && (
+                            <span className="flex flex-wrap items-center gap-x-1.5">
+                              {fromNote.text}
+                              {fromNote.pick && !fetchingPr && (
+                                <Button variant="quiet" size="sm" className="-my-1" onClick={() => pickNamedPr(fromNote.pick!)}>
+                                  Pick PR #{fromNote.pick.pr.number}
+                                </Button>
+                              )}
+                            </span>
+                          )}
+                        </SaidNote>
+                      </>
                     }
                   >
                     <BaseBranchPicker
@@ -699,13 +787,14 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                         prFetchRef.current++;
                         setFetchingPr(null);
                         setPrError(null);
+                        setGonePr(null);
                         setPickedBase(b);
                         setFromPr(null);
                       })}
                     />
                     {fromPr ? (
                       <span className="octo-rise-in inline-flex items-center gap-1 rounded-control bg-octo-panel-2 py-[2px] pl-[7px] pr-0.5 font-mono text-[11px] text-octo-sage">
-                        PR #{fromPr.number}
+                        PR #{fromPr.pr.number}
                         <button
                           type="button"
                           title="Clear pull request base"
@@ -742,15 +831,13 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                     script={setupScript}
                     onScript={edit((v: string) => {
                       setupEditedRef.current = true;
-                      readUntilRef.current = 0;
+                      setSettling(null);
                       setSetupScript(v);
                     })}
                     onEditing={setInScript}
                     fromConductor={conductorScript !== null && setupScript === conductorScript}
                     takeFocus={heldForScript}
-                    onShown={() => {
-                      if (readUntilRef.current === Infinity) readUntilRef.current = performance.now() + READ_MOMENT_MS;
-                    }}
+                    onShown={() => setSettling((s) => (s === "unshown" ? "script" : s))}
                     reusedBranch={branchCollides}
                     share={shareList}
                     onShare={edit(setShareList)}
@@ -791,7 +878,17 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                 variant="ceremonial"
                 kbd={inScript ? "⌘↵" : "↵"}
                 onClick={handleCreate}
-                disabledReason={beginning ? "Beginning the mission…" : taskValid ? null : "Name the task first"}
+                disabledReason={
+                  beginning
+                    ? "Beginning the mission…"
+                    : !taskValid
+                      ? "Name the task first"
+                      : settling === "note"
+                        ? "Read the line under From first"
+                        : settling
+                          ? "Read the setup script first"
+                          : null
+                }
               >
                 {beginning ? "Beginning…" : "Begin the mission"}
               </Button>
@@ -820,6 +917,25 @@ const ROW_NOTE = "m-0 pb-2.5 pl-[73px] text-[12px] leading-[1.5]";
  *  while edited. */
 const ROW_INPUT =
   "h-7 min-w-0 rounded-control border border-transparent bg-transparent px-2 font-mono text-[12px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] hover:border-octo-border-strong focus:border-octo-brass focus:bg-octo-onyx";
+
+/** How long a region is on screen before it says anything. */
+const SAID_AFTER_MS = 150;
+
+/** A note under a row that is read out when it comes (`role="status"`). The
+ *  region is always there, and one that arrives with the step says its words a
+ *  beat later: a region that comes with its words in it isn't read out. */
+function SaidNote({ children, className, ref }: { children: ReactNode; className: string; ref?: Ref<HTMLDivElement> }) {
+  const [speaks, setSpeaks] = useState(false);
+  useEffect(() => {
+    const id = setTimeout(() => setSpeaks(true), SAID_AFTER_MS);
+    return () => clearTimeout(id);
+  }, []);
+  return (
+    <div ref={ref} role="status" className={`scroll-mb-3 pl-[73px] text-[12px] leading-[1.5] ${className}`}>
+      {speaks && children && <div className="octo-rise-in pb-2">{children}</div>}
+    </div>
+  );
+}
 
 /** One quiet row of what the mission starts with: its key in the label voice,
  *  its value beside it, and what there is to say about it `below`. */
@@ -887,22 +1003,16 @@ function SetupRow({
   // script, that script does, and the task stays as near as it can.
   const reveal = () =>
     (fromConductor ? fieldRef : regionRef).current?.scrollIntoView?.({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-  // The line that says so goes in a beat after its region when both come with
-  // the step: a region that arrives with its words in it isn't read out.
-  const [bringsScript, setBringsScript] = useState(false);
   const cameWithStep = useRef(fromConductor);
   useEffect(() => {
     if (!fromConductor) {
       cameWithStep.current = false;
-      setBringsScript(false);
       return;
     }
     onShown();
-    const id = setTimeout(() => {
-      setBringsScript(true);
-      // Else the row is gliding open, and comes into view as it ends.
-      if (open && (cameWithStep.current || prefersReducedMotion())) requestAnimationFrame(reveal);
-    }, cameWithStep.current ? 150 : 0);
+    // Else the row is gliding open, and comes into view as it ends.
+    if (!open || !(cameWithStep.current || prefersReducedMotion())) return;
+    const id = setTimeout(reveal, SAID_AFTER_MS + 20);
     return () => clearTimeout(id);
   }, [fromConductor]);
   useEffect(() => {
@@ -916,11 +1026,7 @@ function SetupRow({
       label="Setup"
       below={
         <>
-          <p role="status" className="m-0 pl-[73px] text-[12px] leading-[1.5] text-octo-sage">
-            {bringsScript && (
-              <span className="octo-rise-in block pb-1.5">This repo brings its own setup script. Read it, then begin.</span>
-            )}
-          </p>
+          <SaidNote className="text-octo-sage">{fromConductor && "This repo brings its own setup script. Read it, then begin."}</SaidNote>
           {/* What a tour points at is on screen: the fields are named only
               while the row is open. */}
           <Reveal id={id} open={open} onGlideEnd={() => open && reveal()}>

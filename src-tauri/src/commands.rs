@@ -8569,9 +8569,11 @@ pub(crate) fn commit_with_trailers(
 pub struct BranchPr {
     pub branch: String,
     pub pr: crate::github::Pr,
+    /// The commit its head was at.
+    pub head: Option<String>,
 }
 
-/// Parse `gh pr list --json number,title,url,state,isDraft,headRefName` output
+/// Parse `gh pr list --json number,title,url,state,isDraft,headRefName,headRefOid` output
 /// (a JSON array) into branch→PR pairs. Pure (no IO), unit-testable. Skips
 /// entries without a headRefName; normalises gh's UPPERCASE `state`.
 pub(crate) fn parse_open_pr_list(values: &[serde_json::Value]) -> Vec<BranchPr> {
@@ -8586,6 +8588,7 @@ pub(crate) fn parse_open_pr_list(values: &[serde_json::Value]) -> Vec<BranchPr> 
             Some(BranchPr {
                 branch,
                 pr: crate::github::pr_from_json(&pr_val),
+                head: v.get("headRefOid").and_then(|o| o.as_str()).map(String::from),
             })
         })
         .collect()
@@ -8797,48 +8800,100 @@ pub async fn create_pull_request_in(
     Ok(pr)
 }
 
-/// Make a PR's head ref available as a local branch so it can serve as a
-/// workspace base. No-op when the branch already exists locally; otherwise
-/// `git fetch origin pull/<n>/head:<headRefName>` in the login shell (works
-/// for same-repo and fork PRs alike — GitHub exposes every PR head under
-/// `pull/<n>/head` regardless of where the branch lives).
+/// Fetch pull request `number`'s head as it is now, and return the branch that
+/// has it, for a mission to start from. With no local branch of its name, the
+/// head becomes one. One that is there may be an older read of the same pull
+/// request or somebody's work (a fork's pull request can come from its
+/// `main`), so it is never moved: it is returned when it has the head, else
+/// the remote's own branch is (`origin/<name>`), else, for a fork's, a branch
+/// named after the pull request (`pr/<n>`).
 #[tauri::command]
 pub async fn ensure_pr_branch(
     path: String,
     number: u64,
     head_ref_name: String,
-) -> AppResult<()> {
+) -> AppResult<String> {
     let path = expand_tilde(&path);
+    let repo_path = std::path::Path::new(&path);
+    // Refuses a name that isn't a branch's before anything reaches a shell.
+    let as_branch = crate::github::pr_fetch_command(number, &head_ref_name)?;
+    let _guard = crate::git_lock::git_lock(&path).await;
+    let failed = |said: String| AppError::Other(format!("fetching the head of PR #{number} failed: {said}"));
 
-    // Already fetched (or it's a same-repo branch the user has locally)?
-    // Scoped so the !Send `Repository` handle drops before any await.
-    {
-        if let Ok(repo) = crate::git_ops::open_repo(std::path::Path::new(&path)) {
-            if repo
-                .find_reference(&format!("refs/heads/{head_ref_name}"))
-                .is_ok()
-            {
-                return Ok(());
+    let here = crate::git_ops::list_branches(repo_path).is_ok_and(|b| b.contains(&head_ref_name));
+    if !here {
+        run_git_fetch(&path, &as_branch).map_err(failed)?;
+        return Ok(head_ref_name);
+    }
+    run_git_fetch(&path, &crate::github::git_fetch_command(&format!("pull/{number}/head"))).map_err(failed)?;
+    let head = crate::git_ops::fetched_head(repo_path)?;
+    let has_head = |branch: &str| {
+        crate::git_ops::freshest_branch(repo_path, &[branch.to_string()], Some(&head)).is_ok_and(|b| b.has_commit == Some(true))
+    };
+    if has_head(&head_ref_name) {
+        return Ok(head_ref_name);
+    }
+    let remote = format!("origin/{head_ref_name}");
+    let own = crate::github::git_fetch_command(&format!("+refs/heads/{head_ref_name}:refs/remotes/{remote}"));
+    if run_git_fetch(&path, &own).is_ok() && has_head(&remote) {
+        return Ok(remote);
+    }
+    let own_name = format!("pr/{number}");
+    let fetched = run_git_fetch(&path, &crate::github::pr_fetch_command(number, &own_name)?);
+    if has_head(&own_name) {
+        return Ok(own_name);
+    }
+    Err(failed(fetched.err().unwrap_or_else(|| format!("'{own_name}' here has other commits; delete it and try again"))))
+}
+
+/// Run a `git fetch …` in the user's login shell; what it said, when it fails.
+fn run_git_fetch(path: &str, command: &str) -> Result<(), String> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+    let output = std::process::Command::new(&shell)
+        .arg("-l").arg("-c").arg(command)
+        .current_dir(path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The first of `branches`, or a later one that has all its commits and more,
+/// and whether it has `commit` ([`crate::git_ops::freshest_branch`]). Reads
+/// what is on this Mac and nothing else.
+#[tauri::command]
+pub async fn freshest_branch(
+    path: String,
+    branches: Vec<String>,
+    commit: Option<String>,
+) -> AppResult<crate::git_ops::FreshBranch> {
+    crate::git_ops::freshest_branch(std::path::Path::new(&expand_tilde(&path)), &branches, commit.as_deref())
+}
+
+/// Where pull request `number` stands on GitHub now: `open`, `closed`,
+/// `merged`, or `missing` when there is none. An error when it can't be asked.
+#[tauri::command]
+pub async fn pull_request_state(path: String, number: u64) -> AppResult<String> {
+    let said = run_gh_in(&expand_tilde(&path), &format!("gh pr view {number} --json state --jq .state")).await;
+    pr_state_from(said)
+}
+
+/// [`pull_request_state`] from what `gh` said. A login shell may print before
+/// it, so only the last line counts.
+pub(crate) fn pr_state_from(said: AppResult<String>) -> AppResult<String> {
+    match said {
+        Ok(out) => {
+            let state = out.lines().last().unwrap_or("").trim().to_lowercase();
+            match state.as_str() {
+                "open" | "closed" | "merged" => Ok(state),
+                _ => Err(AppError::Other("GitHub CLI returned unexpected output".into())),
             }
         }
+        Err(e) if e.to_string().contains("Could not resolve to a PullRequest") => Ok("missing".into()),
+        Err(e) => Err(e),
     }
-
-    let _guard = crate::git_lock::git_lock(&path).await;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = crate::github::pr_fetch_command(number, &head_ref_name)?;
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(&path)
-        .output()
-        .map_err(|e| AppError::Other(format!("failed to spawn git fetch: {e}")))?;
-
-    if !output.status.success() {
-        let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return Err(AppError::Other(format!(
-            "fetching the head of PR #{number} failed: {combined}"
-        )));
-    }
-    Ok(())
 }
 
 /// Ask the `gh` CLI for the most recent PR on `branch` (any state). Returns
@@ -9173,7 +9228,7 @@ pub async fn pr_failed_check_logs(workspace_path: String, run_ids: Vec<u64>) -> 
 pub async fn open_prs_for_project(project_path: String) -> AppResult<Vec<BranchPr>> {
     let project_path = expand_tilde(&project_path);
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = "gh pr list --state open --json number,title,url,state,isDraft,headRefName --limit 200";
+    let cmd = "gh pr list --state open --json number,title,url,state,isDraft,headRefName,headRefOid --limit 200";
     let output = match tokio::process::Command::new(&shell)
         .arg("-l")
         .arg("-c")
@@ -9221,7 +9276,7 @@ pub(crate) fn parse_merged_heads(values: &[serde_json::Value]) -> MergedHeads {
         if oid.is_empty() {
             continue;
         }
-        let Some(BranchPr { branch, pr }) = parse_open_pr_list(std::slice::from_ref(v)).pop() else {
+        let Some(BranchPr { branch, pr, .. }) = parse_open_pr_list(std::slice::from_ref(v)).pop() else {
             continue;
         };
         out.entry(branch).or_insert((oid.to_string(), pr));

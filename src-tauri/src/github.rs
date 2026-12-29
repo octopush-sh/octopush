@@ -347,10 +347,13 @@ pub fn pr_fetch_command(number: u64, head_ref_name: &str) -> AppResult<String> {
             "The head branch of PR #{number} isn't a valid branch name."
         )));
     }
-    Ok(format!(
-        "git fetch origin {} 2>&1",
-        crate::git_ops::quote_git_ref(&format!("pull/{number}/head:{head_ref_name}")),
-    ))
+    Ok(git_fetch_command(&format!("pull/{number}/head:{head_ref_name}")))
+}
+
+/// `git fetch origin '<refspec>'`. A name in the refspec must have passed
+/// `git_ops::is_git_ref_arg`.
+pub fn git_fetch_command(refspec: &str) -> String {
+    format!("git fetch origin {} 2>&1", crate::git_ops::quote_git_ref(refspec))
 }
 
 pub fn pr_from_json(v: &serde_json::Value) -> Pr {

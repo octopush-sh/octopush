@@ -557,6 +557,53 @@ fn upstream_ahead_behind(repo: &Repository) -> Option<(usize, usize)> {
     repo.graph_ahead_behind(local_oid, upstream_oid).ok()
 }
 
+/// What [`freshest_branch`] found.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreshBranch {
+    pub branch: String,
+    /// Whether it has the commit asked about; `None` when none was.
+    pub has_commit: Option<bool>,
+}
+
+/// The first of `branches` (local, or remote-tracking as `origin/x`), or a
+/// later one that has all its commits and more. Two that went separate ways
+/// can't be told apart, so the earlier stays. Also whether the one chosen has
+/// `commit`; one that isn't in this repository is one it doesn't have. Local
+/// reads only.
+pub fn freshest_branch(path: &Path, branches: &[String], commit: Option<&str>) -> AppResult<FreshBranch> {
+    let repo = open_repo(path)?;
+    let tip = |name: &str| {
+        repo.find_branch(name, git2::BranchType::Local)
+            .or_else(|_| repo.find_branch(name, git2::BranchType::Remote))
+            .and_then(|b| b.get().peel_to_commit())
+            .map(|c| c.id())
+            .map_err(|e| AppError::Other(format!("read branch '{name}': {e}")))
+    };
+    let ahead = |a: git2::Oid, of: git2::Oid| a != of && repo.graph_descendant_of(a, of).unwrap_or(false);
+    let mut names = branches.iter();
+    let first = names.next().ok_or_else(|| AppError::Other("no branch to read".into()))?;
+    let mut best = (first, tip(first)?);
+    for name in names {
+        let Ok(id) = tip(name) else { continue };
+        if ahead(id, best.1) {
+            best = (name, id);
+        }
+    }
+    let has_commit = commit.map(|c| git2::Oid::from_str(c).is_ok_and(|c| c == best.1 || ahead(best.1, c)));
+    Ok(FreshBranch { branch: best.0.clone(), has_commit })
+}
+
+/// The commit the last `git fetch` in `path` brought (`FETCH_HEAD`).
+pub fn fetched_head(path: &Path) -> AppResult<String> {
+    let repo = open_repo(path)?;
+    let head = repo
+        .revparse_single("FETCH_HEAD")
+        .and_then(|o| o.peel_to_commit())
+        .map_err(|e| AppError::Other(format!("read what was fetched: {e}")))?;
+    Ok(head.id().to_string())
+}
+
 /// Create `branch_name` from `from`, idempotently. Returns `true` if it created a
 /// NEW branch, `false` if the branch already existed and was reused. Callers use
 /// this to record whether Octopush owns the branch — so deleting the workspace

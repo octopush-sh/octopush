@@ -936,6 +936,15 @@ export interface ShipReadiness {
 export interface BranchPr {
   branch: string;
   pr: Pr;
+  /** The commit its head was at, when the answer carried it. */
+  head?: string | null;
+}
+
+/** `freshest_branch`'s answer: the branch, and whether it has the commit
+ *  asked about (null when none was). */
+export interface FreshBranch {
+  branch: string;
+  hasCommit: boolean | null;
 }
 
 /** A mission whose PR was merged at its worktree's HEAD, with a clean
