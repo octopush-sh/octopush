@@ -140,6 +140,25 @@ describe("StatusLine: a message that can be read whole (#1898)", () => {
     expect(container.querySelector("[aria-live='polite']")).toBeEmptyDOMElement();
   });
 
+  it("takes the focus while it is open and scrolls, and only then (#2000)", () => {
+    narrow = true;
+    render(<StatusLine text={LONG} openClassName="max-h-32 overflow-y-auto" />);
+    const line = whole(LONG);
+    expect(line).not.toHaveAttribute("tabindex");
+    fireEvent.click(disclosure()!);
+    expect(line).toHaveAttribute("tabindex", "0");
+    expect(line).toHaveClass("max-h-32", "overflow-y-auto");
+    fireEvent.click(disclosure()!);
+    expect(line).not.toHaveAttribute("tabindex");
+  });
+
+  it("isn't focusable open when it doesn't scroll", () => {
+    narrow = true;
+    render(<StatusLine text={LONG} />);
+    fireEvent.click(disclosure()!);
+    expect(whole(LONG)).not.toHaveAttribute("tabindex");
+  });
+
   it("announces the line, never its buttons", () => {
     narrow = true;
     render(<StatusLine role="alert" text={LONG} copy={() => LONG} />);
@@ -200,6 +219,19 @@ describe("a clickable row that holds one", () => {
     select(words(), 0, 20);
     click();
     expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a press on its text to the text, so a double-click selects a word (#2000)", () => {
+    const press = (target: Element) => {
+      fireEvent.mouseDown(target, { clientX: 10, clientY: 10 });
+      fireEvent.click(target, { clientX: 10, clientY: 10 });
+    };
+    press(whole(LONG));
+    press(whole(LONG));
+    expect(open).not.toHaveBeenCalled();
+    // Anywhere else on the row is still a press of it.
+    press(screen.getByText("Sample run"));
+    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it("keeps its buttons' presses to themselves", async () => {

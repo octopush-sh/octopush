@@ -6,6 +6,7 @@
 
 import type { Run, RunStage } from "./ipc";
 import { formatUsd } from "./cost";
+import { diffHeaderPath } from "./gitPath";
 import { downloadsFirst, recipeChoices, recipeOrigin, sameRecipe, type RecipeKind, type RecipeReport, type RunRecipe } from "./runRecipe";
 
 /** The recipe the card offers: the dialog's first choice (the one chosen in
@@ -188,8 +189,8 @@ export function diffFileCount(stages: RunStage[]): number | null {
   if (!snapshot) return null;
   const files = new Set<string>();
   for (const line of snapshot.split("\n")) {
-    const m = /^diff --git a\/(.+?) b\//.exec(line);
-    if (m) files.add(m[1]);
+    const path = diffHeaderPath(line);
+    if (path !== null) files.add(path);
   }
   return files.size;
 }

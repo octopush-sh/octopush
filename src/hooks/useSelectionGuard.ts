@@ -17,9 +17,13 @@ const endsOf = (s: Selection | null) => (s ? [s.anchorNode, s.anchorOffset, s.fo
  * selection fires a `click` on the row, which must not act on it.
  *
  * Put `onMouseDown` on the row, and in its `onClick` return early when
- * `selected(e)`: this press selected text in the row. A selection that was
- * there before the press doesn't count: a press on `user-select: none` ground
- * leaves it on the screen, and that press is a plain click.
+ * `selected(e)`: this press selected text in the row, or landed on its
+ * selectable text (`.octo-selectable`, under the text cursor), which is read,
+ * not pressed, so a double-click there selects a word instead of opening the
+ * row on its first click (#2000); the rest of the row is still the target. A
+ * selection that was there before the press doesn't count: a press on
+ * `user-select: none` ground leaves it on the screen, and that press is a
+ * plain click.
  */
 export function useSelectionGuard(): {
   onMouseDown: (e: MouseEvent) => void;
@@ -33,6 +37,8 @@ export function useSelectionGuard(): {
         press.current = { x: e.clientX, y: e.clientY, ends: endsOf(window.getSelection()) };
       },
       selected: (e) => {
+        const text = e.target instanceof Element ? e.target.closest(".octo-selectable") : null;
+        if (text && text !== e.currentTarget && e.currentTarget.contains(text)) return true;
         const now = window.getSelection();
         if (!now || now.isCollapsed || now.rangeCount === 0 || now.toString() === "") return false;
         if (!now.getRangeAt(0).intersectsNode(e.currentTarget)) return false;

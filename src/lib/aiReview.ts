@@ -1,4 +1,5 @@
 import { DIFF_TRUNCATED_MARKER, diffFileCount, isDiffTruncated } from "./reviewSource";
+import { diffHeaderPath } from "./gitPath";
 
 export type Severity = "high" | "medium" | "low";
 export type Category = "bug" | "missing-test" | "security" | "style" | "perf" | "other";
@@ -154,8 +155,7 @@ function splitFiles(diff: string): string[] {
 /** The file a chunk is about: the `b/` path of its `diff --git` header. */
 function chunkPath(chunk: string): string {
   const header = chunk.slice(chunk.indexOf("diff --git ")).split("\n", 1)[0];
-  const m = /^diff --git a\/.* b\/(.*)$/.exec(header);
-  return m ? m[1] : header.replace(/^diff --git /, "");
+  return diffHeaderPath(header) ?? header.replace(/^diff --git /, "");
 }
 
 /** Fit a review diff to the model (#943). Drops the backend's truncation
