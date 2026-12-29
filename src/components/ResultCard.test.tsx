@@ -51,7 +51,7 @@ const report = (over: Partial<RecipeReport> = {}): RecipeReport => ({
   inferred: [page],
   ports: { base: 40020, count: 10 },
   preview: null,
-  posture: { mode: "Ask first", sandboxed: true, shipsNothing: false },
+  posture: { mode: "Ask first", sandboxed: true },
   ...over,
 });
 

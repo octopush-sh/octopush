@@ -63,30 +63,6 @@ describe("PermissionModeControl", () => {
     expect(ipcMock.setThreadPermissionMode).toHaveBeenCalledTimes(1);
   });
 
-  it("a read-only mission's Plan only shows a lock and can't be changed, whatever is stored", async () => {
-    backend = { stored: "edit", effective: "plan", forced: true };
-    render(<PermissionModeControl threadId="t1" streaming={false} />);
-    const chip = await screen.findByRole("button", { name: /^Permission mode: Plan only\. This workspace's mission is read-only/ });
-    expect(chip).toHaveAttribute("aria-disabled", "true");
-    expect(chip.getAttribute("title")).toContain("can't be changed");
-    fireEvent.click(chip);
-    expect(screen.queryByRole("dialog")).toBeNull();
-    await act(() => usePermissionModeStore.getState().cycle("t1"));
-    await act(() => usePermissionModeStore.getState().set("t1", "edit"));
-    expect(ipcMock.setThreadPermissionMode).not.toHaveBeenCalled();
-  });
-
-  it("with Plan only stored under a read-only mission, it's still locked: the backend says forced (#1231)", async () => {
-    backend = { stored: "plan", effective: "plan", forced: true };
-    render(<PermissionModeControl threadId="t1" streaming={false} />);
-    const chip = await screen.findByRole("button", { name: /^Permission mode: Plan only\. This workspace's mission is read-only/ });
-    expect(chip).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(chip);
-    expect(screen.queryByRole("dialog")).toBeNull();
-    await act(() => usePermissionModeStore.getState().cycle("t1"));
-    expect(ipcMock.setThreadPermissionMode).not.toHaveBeenCalled();
-  });
-
   it("cycles in order, and a write that fails puts the chip back", async () => {
     render(<PermissionModeControl threadId="t1" streaming={false} />);
     await screen.findByRole("button", { name: "Permission mode: Edit freely" });

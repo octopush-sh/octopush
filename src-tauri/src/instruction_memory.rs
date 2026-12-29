@@ -25,7 +25,6 @@
 
 use crate::error::{AppError, AppResult};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The heading every remembered rule sits under.
 pub const HEADING: &str = "## Remembered in Talk";
@@ -121,9 +120,8 @@ pub fn with_rule(existing: Option<&str>, rule: &str) -> String {
 /// Whether git ignores `name` in `dir`. Anything but a clear "yes" (git
 /// missing, not a repo) reads as not ignored.
 fn git_ignores(dir: &Path, name: &str) -> bool {
-    Command::new("git")
+    crate::own_git::own_git(dir)
         .args(["check-ignore", "-q", "--", name])
-        .current_dir(dir)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -211,7 +209,7 @@ pub(crate) fn write_no_follow(path: &Path, text: &str) -> AppResult<()> {
 /// (`git rev-parse --git-path`), joined to `dir` when relative. `None`
 /// outside a repository or without git.
 fn git_path(dir: &Path, rel: &str) -> Option<PathBuf> {
-    let out = Command::new("git").args(["rev-parse", "--git-path", rel]).current_dir(dir).output().ok()?;
+    let out = crate::own_git::own_git(dir).args(["rev-parse", "--git-path", rel]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -224,7 +222,7 @@ fn git_path(dir: &Path, rel: &str) -> Option<PathBuf> {
 /// empty at the repository's root, `sub/dir/` in a subfolder. `None` outside
 /// a repository or without git.
 fn git_prefix(dir: &Path) -> Option<String> {
-    let out = Command::new("git").args(["rev-parse", "--show-prefix"]).current_dir(dir).output().ok()?;
+    let out = crate::own_git::own_git(dir).args(["rev-parse", "--show-prefix"]).output().ok()?;
     if !out.status.success() {
         return None;
     }

@@ -109,8 +109,7 @@ interface Props {
   /** The Talk group's commands, for the active workspace; absent without
    *  one. `onCopy` is absent with no conversation, `onFocusApproval` while
    *  no approval card waits in the conversation Talk shows, and `mode`
-   *  (the conversation's permission mode, #1231) while it is unknown or a
-   *  read-only mission forces it. */
+   *  (the conversation's permission mode, #1231) while it is unknown. */
   talk?: {
     onNew: () => void;
     onSwitch: () => void;

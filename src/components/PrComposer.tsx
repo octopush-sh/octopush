@@ -29,7 +29,6 @@ import {
   provenanceTurns,
 } from "../lib/prDraft";
 import { usePrStore } from "../stores/prStore";
-import { PUBLISH_OFF, useShipsNothing } from "../lib/missionIntent";
 import { Button, IconAction } from "./controls/Button";
 import { SheetFoot, SheetHead, SheetTitle } from "./controls/Sheet";
 import { Switch } from "./controls/Switch";
@@ -60,7 +59,6 @@ interface Props {
 
 export function PrComposer({ workspace, workspacePath, onClose }: Props) {
   const [phase, setPhase] = useState<Phase>({ kind: "checking" });
-  const shipsNothingHere = useShipsNothing(workspace.id);
   const [branches, setBranches] = useState<BranchList>({ local: [], remote: [] });
   const [branch, setBranch] = useState<string | null>(null);
   const [base, setBase] = useState<string | null>(null);
@@ -258,11 +256,8 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
       ["Time", reportTime(Date.now())],
     ]);
 
-  // A mission that ships nothing (#1592): the push and the PR this button
-  // starts are refused, so it is off here.
-  const publishOff = shipsNothingHere ? PUBLISH_OFF : null;
   const canCreate =
-    phase.kind === "ready" && !!base && title.trim().length > 0 && !creating && !drafting && !noChanges && !publishOff;
+    phase.kind === "ready" && !!base && title.trim().length > 0 && !creating && !drafting && !noChanges;
 
   function changeBase(next: string) {
     if (next === base) return;
@@ -418,7 +413,6 @@ export function PrComposer({ workspace, workspacePath, onClose }: Props) {
               tour={tourId("pr-composer-create")}
               onClick={() => void handleCreate()}
               disabled={!canCreate}
-              disabledReason={publishOff}
             >
               {creating && <Loader2 size={14} aria-hidden className="animate-spin" />}
               {draft ? "Open the draft pull request" : "Open the pull request"}

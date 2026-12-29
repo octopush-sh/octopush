@@ -647,9 +647,10 @@ fn platform_command(pid: i32) -> Option<String> {
     const CTL_KERN: libc::c_int = 1;
     const KERN_PROCARGS2: libc::c_int = 49;
     // The probe returns the process's whole (page-rounded) argument space,
-    // not the argv length — Darwin's ARG_MAX is 256 KiB, so a sane answer is
-    // far below this. The cap is a sanity bound on what we will allocate for a
-    // kernel answer, not a promise about argv's size.
+    // not the argv length. Darwin takes at most ARG_MAX bytes of arguments and
+    // environment together: 1 MiB, and 256 KiB on older macOS (`sandbox.rs`
+    // has a test that asks the system). The cap is a sanity bound on what we
+    // will allocate for a kernel answer, not a promise about argv's size.
     const MAX_ARGS_BYTES: libc::size_t = 1 << 20;
 
     let mut mib = [CTL_KERN, KERN_PROCARGS2, pid];

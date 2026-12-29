@@ -25,7 +25,6 @@ const { PrComposer } = await import("./PrComposer");
 const { usePrStore } = await import("../stores/prStore");
 const { _resetHelperModelsForTests } = await import("../lib/helperModels");
 const { useMissionsStore } = await import("../stores/missionsStore");
-const { PUBLISH_OFF } = await import("../lib/missionIntent");
 
 const WS: Workspace = {
   id: "ws-1",
@@ -155,26 +154,19 @@ describe("PrComposer", () => {
     expect(screen.getByRole("button", { name: "Open the pull request" })).not.toHaveAttribute("aria-disabled");
   });
 
-  it("in a mission that ships nothing, create (and the push before it) is off with its title (#1592)", async () => {
+  it("creates a pull request, pushing first, from a test mission as from any other (#2155)", async () => {
     ready();
     ipcMock.getGitStatus.mockResolvedValue(status({ ahead: 2 }));
+    ipcMock.pushBranch.mockResolvedValue("ok");
+    ipcMock.createPullRequest.mockResolvedValue({ number: 7, title: "Add CSV export", url: "https://github.com/o/r/pull/7", isDraft: false, state: "open" });
     useMissionsStore.setState({ missionByWorkspaceId: { "ws-1": { intent: "test", gitIsolation: "ephemeral" } as Mission } });
-    const { unmount } = renderComposer();
-    await screen.findByDisplayValue("Add CSV export");
-    const create = screen.getByRole("button", { name: "Open the pull request" });
-    expect(create).toHaveAttribute("aria-disabled", "true");
-    expect(create).toHaveAttribute("title", PUBLISH_OFF);
-    fireEvent.click(create);
-    expect(ipcMock.pushBranch).not.toHaveBeenCalled();
-    expect(ipcMock.createPullRequest).not.toHaveBeenCalled();
-    unmount();
-
-    useMissionsStore.setState({ missionByWorkspaceId: { "ws-1": { intent: "build", gitIsolation: "worktree" } as Mission } });
     renderComposer();
     await screen.findByDisplayValue("Add CSV export");
-    const live = screen.getByRole("button", { name: "Open the pull request" });
-    expect(live).not.toHaveAttribute("aria-disabled");
-    expect(live).not.toHaveAttribute("title");
+    const create = screen.getByRole("button", { name: "Open the pull request" });
+    expect(create).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(create);
+    await waitFor(() => expect(ipcMock.createPullRequest).toHaveBeenCalled());
+    expect(ipcMock.pushBranch).toHaveBeenCalled();
     useMissionsStore.setState({ missionByWorkspaceId: {} });
   });
 

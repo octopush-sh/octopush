@@ -15,7 +15,8 @@ Status of the evidence in this document:
 - **Run for this design**, on Linux with git 2.43.0, Git LFS 3.4.1, gh 2.89.0, npm and make, in
   throwaway repositories with local remotes: section 4, with a prototype of the wrapper and the hook
   in shell and Python. No Rust was built.
-- **Only a Mac can confirm:** what slice 0 lists.
+- **Run on a Mac on 2026-12-27** (macOS 15.8.3, a GitHub runner), by the script of slice 0: what that
+  slice lists. The answers are under its table.
 - **Not studied:** other products.
 
 ## 1. What this protects against
@@ -369,7 +370,25 @@ at the end. No product code. What it asks, and what each answer changes:
 | `git` in Claude Code's own shell: is it ours, and does its documented environment file make it so? | Slice 7 sets that file; if neither works, Claude Code stages stay as today and slice 7 ships API stages |
 | The socket and the notes folder, from a sandboxed command | The sandbox profile gets one rule, for those two paths |
 
-The Claude Code question needs a Mac where it is signed in; the rest runs on any Mac.
+It runs on any Mac. The Claude Code question (`--claude`) is asked against a stand-in for the API, with
+a home of its own, so nobody has to be signed in.
+
+*What it said* (#1932), with Apple's git attached and every push to a local bare remote:
+
+| Question | Answer | What it means |
+|---|---|---|
+| Does it read the entries? | Yes: Apple's 2.39.5 behind `/usr/bin/git`, and Homebrew's 2.56.1 | Slice 2 attaches with an entry |
+| Husky 9.1.7, lefthook 2.3.3, `pre-commit` 4.7.0 | Yes. The check ran first, then the tool's hook with its refusal kept, and neither ran past a refused check. None wrote in our folder | Supported as they are |
+| Git LFS 3.8.1 | Yes. It uploaded after the check, and nothing when the push was refused | Nothing to wait for |
+| The socket, from a command whose writes are confined | Reached | No rule |
+| The socket, from the first build's sandbox, where only the loopback is open | Refused. With `(allow network-outbound (literal "<the socket>"))`, reached | That profile gets this one rule, in slice 7 |
+| A note in the stage's own temporary folder, from that stricter sandbox | Written | No rule |
+| `git` in Claude Code 2.1.358's own shell | Ours. It keeps the PATH it was started with, also when startup files put another folder first. **Not** when they make `git` an alias | An alias is what slice 7 must handle |
+| The same alias, and `CLAUDE_ENV_FILE` naming a file that drops it | Ours | Slice 7 sets that file |
+
+Not covered: it was one clean GitHub runner, with zsh as Claude Code's shell, not a Mac someone works
+on; the sandbox profiles were written as the app writes them, but aren't the app's own (slice 7's
+tests use those); startup files other than a PATH and an alias; bash or fish; an older macOS.
 
 **1. From git's lines to a scan.** `push_check/given.rs`, `secret_scan::given_files`. No surface.
 *Real git:* new, forced, deleted, `--all`, `--tags`, `--mirror`; tags on anything; 6.2's two rules and

@@ -103,6 +103,12 @@ impl Evidence {
     pub fn is_empty(&self) -> bool {
         self.checks.is_empty() && self.unbacked.is_empty()
     }
+
+    /// Whether a check passed with no edit after it: the one thing a later
+    /// edit would change here.
+    pub fn holds_a_pass(&self) -> bool {
+        self.checks.iter().any(|c| c.result == CheckResult::Passed && !c.before_edit)
+    }
 }
 
 // ─── Journaling a call ───────────────────────────────────────────────────
@@ -181,11 +187,17 @@ pub fn command_text(command: Option<&Value>) -> String {
 
 /// Adds to a call's `tool_result` entry what only its whole output says, as
 /// the entry keeps the first line: the shell itself stopped (a `cd` failed,
-/// a pattern matched nothing), so the check may never have run; or the run
-/// passed with no test in it.
+/// a pattern matched nothing), so the check may never have run, or `tee`
+/// couldn't write its file; or the run passed with no test in it.
 pub fn note_output(entry: &mut Value, ok: bool, output: &str) {
-    static SHELL_ERROR: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^(?:\(eval\)|(?:/\S*/)?(?:zsh|bash|sh)):(?:\w+:)? ?(?:line )?\d+:").expect("shell error pattern"));
+    // bash 3.2, macOS's own, names no line when a file can't be opened.
+    static SHELL_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?m)^(?:(?:\(eval\)|(?:/\S*/)?(?:zsh|bash|sh)):(?:\w+:)? ?(?:line )?\d+:|(?:/\S*/)?tee: \S",
+            r"|(?:/\S*/)?(?:bash|sh): .+: (?:No such file or directory|Permission denied|Is a directory|Not a directory|Read-only file system|ambiguous redirect)$)",
+        ))
+        .expect("shell error pattern")
+    });
     if ok && ran_no_test(output) {
         entry["noTests"] = json!(true);
     }
@@ -201,9 +213,16 @@ fn ran_no_test(output: &str) -> bool {
         Regex::new(pattern).expect("test output pattern")
     }
     // How many passed. The line that counts files or suites isn't read.
+    // Swift Testing counts its suites too; Jest's and Vitest's JSON reporters
+    // name the count.
     static PASSED: LazyLock<Regex> = LazyLock::new(|| {
-        regex(r"(?im)^\W*test (?:suites|files)\b.*$|\b(\d+) (?:tests? )?(?:passed|passing)\b|\bpass +(\d+)$|^\s*(\d+) pass$")
+        regex(concat!(
+            r"(?im)^\W*test (?:suites|files)\b.*$|\b(\d+) (?:tests? )?(?:passed|passing)\b|\bpass +(\d+)$|^\s*(\d+) pass$",
+            r#"|\btest run with (\d+) tests? in \d+ suites? passed\b|"numPassedTests":\s*(\d+)"#,
+        ))
     });
+    // A TAP line of a test, and its directive (`# SKIP`) if any.
+    static TAP_OK: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^\s*ok \d+\b(.*)$"));
     // How many ran, the skipped ones too, and how many of those were skipped.
     static RAN: LazyLock<Regex> =
         LazyLock::new(|| regex(r"(?im)\b(\d+) examples?\b|^[\Wℹ]*(?:running|executed|ran|tests) (\d+)(?: tests?\b|$)"));
@@ -222,6 +241,12 @@ fn ran_no_test(output: &str) -> bool {
     if go || passed.iter().any(|n| *n > 0) {
         return false;
     }
+    // TAP with no count of its own (Vitest's): a test that ran says `ok`
+    // with no directive.
+    if passed.is_empty() && output.contains("TAP version") {
+        let skipped = |rest: &str| ["# skip", "# todo"].iter().any(|d| rest.to_ascii_lowercase().contains(d));
+        return !TAP_OK.captures_iter(output).any(|c| !skipped(&c[1]));
+    }
     match (&passed[..], &ran[..]) {
         ([], []) => NONE.is_match(output),
         ([], ran) => ran.iter().sum::<u64>() <= counts(&SKIPPED).iter().sum(),
@@ -230,20 +255,31 @@ fn ran_no_test(output: &str) -> bool {
 }
 
 /// An API stage's `run_command` result: its text-based `ok` stays the
-/// journal's; `exitOk` is the exit status (`exit`, when it is the command's
-/// own) of a command that ended by itself, and `refused` says it never
-/// started.
-pub fn api_result(ok: bool, output: &str, exit: Option<bool>, refused: bool) -> Value {
-    let says = |starts: &[&str]| exit != Some(true) && starts.iter().any(|s| output.starts_with(s));
-    let cut = says(&["Command timed out after", "Command stopped by the director", "Failed waiting for command", "tool execution task failed"]);
+/// journal's; `exit` is the exit code of a command that ended by itself, when
+/// it is the command's own, and `refused` says it never started.
+pub fn api_result(ok: bool, output: &str, exit: Option<i32>, refused: bool) -> Value {
+    // What `run_command` puts before each line of the errors.
+    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\[stderr\] ").expect("error line pattern"));
     let mut entry = json!({ "kind": "tool_result", "ok": ok, "detail": crate::orchestrator::live::summarize(output) });
-    if refused || says(&["Not run:", "Sandbox unavailable", "Failed to execute command:"]) {
-        entry["refused"] = json!(true);
-    } else if let Some(exit) = exit.filter(|_| !cut) {
-        entry["exitOk"] = json!(exit);
+    let never_ran = ["Not run:", "Sandbox unavailable", "Failed to execute command:"].iter().any(|s| output.starts_with(s));
+    match exit {
+        _ if refused => entry["refused"] = json!(true),
+        Some(code) => note_exit(&mut entry, code.into()),
+        None if never_ran => entry["refused"] = json!(true),
+        None => {}
     }
-    note_output(&mut entry, exit == Some(true), output);
+    note_output(&mut entry, exit == Some(0), &MARK.replace_all(output, ""));
     entry
+}
+
+/// Adds to a Codex or API command's `tool_result` entry how it ended:
+/// `exitOk`, and the code of any other exit, as not each one is a failure
+/// (#1921). An entry from before the code was kept has only `exitOk`.
+pub fn note_exit(entry: &mut Value, code: i64) {
+    entry["exitOk"] = json!(code == 0);
+    if code != 0 {
+        entry["exitCode"] = json!(code);
+    }
 }
 
 // ─── Reading the journal ─────────────────────────────────────────────────
@@ -282,14 +318,14 @@ fn has_no_result(tool: &str) -> bool {
 /// How a call ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
-    Exit(bool),
+    Exit(i64),
     TimedOut,
     Backgrounded,
     /// Claude Code moved it to the background while it ran: what came back
     /// says nothing of how it went.
     Detached,
-    /// An exit 1 that Claude Code doesn't call an error (a last `grep` that
-    /// matched nothing).
+    /// An exit that is no failure: a 1 that Claude Code doesn't call an error
+    /// (a last `grep` that matched nothing), or pytest's 5, no test collected.
     NoError,
     Refused,
     /// No result came, or it doesn't say.
@@ -317,6 +353,19 @@ struct Call {
 /// How Claude Code words a call it never ran.
 const NEVER_RAN: &[&str] = &["Permission to use ", "<tool_use_error>", "The user doesn't want to proceed with this tool use"];
 
+/// What a command's exit code says of how it ended.
+fn exited(call: &Call, code: i64) -> Ended {
+    let pytest = |r: &shell::Ran| r.class == CheckClass::Test && shell::names_pytest(&r.label);
+    match code {
+        5 if call.facts.checks.iter().any(pytest) => Ended::NoError,
+        // `timeout`'s own.
+        124 => Ended::TimedOut,
+        // Not found, not executable, or killed.
+        126 | 127 | 130 | 137 | 143 | i64::MIN..0 => Ended::Unknown,
+        code => Ended::Exit(code),
+    }
+}
+
 fn ended(call: &Call, entry: &Value) -> Ended {
     let is = |key: &str| entry.get(key).and_then(Value::as_bool);
     let detail = entry.get("detail").and_then(Value::as_str).unwrap_or("");
@@ -332,22 +381,17 @@ fn ended(call: &Call, entry: &Value) -> Ended {
             // Moved to the background by Claude Code itself.
             Some(true) if lower.starts_with("command ") && lower.contains("background") => return Ended::Detached,
             Some(true) if is("exitHidden") == Some(true) => None,
-            Some(true) => Some(true),
+            Some(true) => Some(0),
             _ if NEVER_RAN.iter().any(|s| detail.starts_with(s)) => return Ended::Refused,
-            _ => match detail.strip_prefix("Exit code ").map(|code| code.trim()) {
-                Some("124") => return Ended::TimedOut,
-                // Not found, not executable, or killed.
-                Some("126" | "127" | "130" | "137" | "143") => None,
-                Some(_) => Some(false),
-                None => None,
-            },
+            _ => detail.strip_prefix("Exit code ").map(|code| code.trim().parse().unwrap_or(1)),
         }
     } else {
-        is("exitOk")
+        is("exitOk").map(|ok| if ok { 0 } else { entry["exitCode"].as_i64().unwrap_or(1) })
     };
-    match exit {
-        Some(false) if is("shellError") == Some(true) => Ended::Unknown,
-        Some(ok) => Ended::Exit(ok),
+    match exit.map(|code| exited(call, code)) {
+        // From 128 on a signal ended it: the shell's line is about that.
+        Some(Ended::Exit(1..128)) if is("shellError") == Some(true) => Ended::Unknown,
+        Some(ended) => ended,
         None if lower.starts_with("command timed out after") => Ended::TimedOut,
         None if is("exitHidden") == Some(true) => Ended::NoError,
         None => Ended::Unknown,
@@ -374,10 +418,13 @@ fn calls(entries: &[Value]) -> (Vec<Call>, Vec<(usize, Edits)>) {
         match text("kind") {
             // The director discarded the stage's changes.
             Some("notice") if e["reverted"] == true => others.push((at, Edits::Yes)),
-            // A resumed session: the calls it was stopped in never answer.
+            // A resumed session: the calls it was stopped in never answer. A
+            // file changed while it waited (#1921), or may have.
             Some("reset") => {
                 open.clear();
-                if e["touched"] == true {
+                if e["edited"] == true {
+                    others.push((at, Edits::Yes));
+                } else if e["touched"] == true {
                     others.push((at, Edits::Maybe));
                 }
             }
@@ -455,11 +502,13 @@ pub fn from_journal(entries: &[Value], kind: &ArtifactKind, artifact: &str) -> E
                 // From when it started: an edit made while it ran counts.
                 let since = edits.iter().filter(|(at, _)| *at > call.at).map(|(_, e)| *e).max().unwrap_or_default().max(run.then_edits);
                 let result = match call.ended {
-                    Ended::Exit(true) if class == CheckClass::Test && call.no_tests => CheckResult::Unknown,
+                    Ended::Exit(0) if class == CheckClass::Test && call.no_tests => CheckResult::Unknown,
                     // Something that may have changed the code ran since.
-                    Ended::Exit(true) if run.pass && since == Edits::Maybe => CheckResult::Unknown,
-                    Ended::Exit(true) if run.pass => CheckResult::Passed,
-                    Ended::Exit(false) if run.fail => CheckResult::Failed,
+                    Ended::Exit(0) if run.pass && since == Edits::Maybe => CheckResult::Unknown,
+                    Ended::Exit(0) if run.pass => CheckResult::Passed,
+                    Ended::Exit(0) => CheckResult::Unknown,
+                    Ended::Exit(1) if run.unopened => CheckResult::Unknown,
+                    Ended::Exit(_) if run.fail => CheckResult::Failed,
                     Ended::TimedOut if run.fail => CheckResult::TimedOut,
                     Ended::Backgrounded => CheckResult::Backgrounded,
                     _ => CheckResult::Unknown,
@@ -506,14 +555,23 @@ const CLAIMS: &[(CheckClass, &[&str])] = &[
         CheckClass::Test,
         &[
             "tests pass", "tests passed", "tests still pass", "tests all pass", "tests now pass", "tests are passing", "tests are green", "tests green",
-            "test suite passes", "test suite is green", "tests succeed",
+            "test suite passes", "test suite is green", "tests succeed", "tests: pass", "tests: passed", "tests: passing", "tests: green",
         ],
     ),
     (
         CheckClass::Build,
-        &["build succeeds", "build succeeded", "build passes", "build passed", "build is green", "builds cleanly", "builds successfully", "compiles cleanly"],
+        &[
+            "build succeeds", "build succeeded", "build passes", "build passed", "build is green", "builds cleanly", "builds successfully", "compiles cleanly",
+            "build: passes", "build: passed", "build: succeeds", "build: green", "build: clean",
+        ],
     ),
-    (CheckClass::Lint, &["lint clean", "lint is clean", "lint passes", "lint passed", "no lint errors", "linter passes", "linter is clean"]),
+    (
+        CheckClass::Lint,
+        &[
+            "lint clean", "lint is clean", "lint passes", "lint passed", "no lint errors", "linter passes", "linter is clean", "lint: clean", "lint: passes",
+            "lint: passed", "lint: green",
+        ],
+    ),
     (
         CheckClass::Types,
         &[
@@ -561,24 +619,116 @@ const FOLLOWS: &[&str] = &[
     "and", "with", "without", "now", "again", "locally", "after", "for", "too", "as", "at", "under", "both", "here", "cleanly", "successfully",
 ];
 
+/// What follows a "pass" is something it passes ("pass a fake clock"), not
+/// how ("pass locally") or how long ("pass in 12s").
+fn passes_something(after: &str) -> bool {
+    let Some(a) = after.strip_prefix(' ') else { return false };
+    let Some(word) = words(a).next().filter(|w| a.starts_with(w)) else { return false };
+    let timed = word == "in" && a[word.len()..].trim_start().starts_with(|c: char| c.is_ascii_digit());
+    !FOLLOWS.contains(&word) && !timed
+}
+
 /// `phrase` is said in `sentence` of all of them, and with nothing it is done to.
 fn says(sentence: &str, phrase: &str) -> bool {
     sentence.match_indices(phrase).any(|(at, _)| {
         let after = &sentence[at + phrase.len()..];
-        let object = ["pass", "passes", "passed"].iter().any(|v| phrase.ends_with(v))
-            && after.strip_prefix(' ').and_then(|a| words(a).next().filter(|w| a.starts_with(w))).is_some_and(|w| !FOLLOWS.contains(&w));
+        let object = ["pass", "passes", "passed"].iter().any(|v| phrase.ends_with(v)) && passes_something(after);
         !after.starts_with(|c: char| c.is_alphanumeric()) && !object && (phrase.starts_with("no ") || !is_partial(&sentence[..at]))
     })
+}
+
+/// A command, or a script's bare name, said to pass (`` `npm test` passes ``,
+/// `` `lint` is clean ``).
+static COMMAND_PASSES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"`([^`\n]{1,120})` (?:passes|passed|is passing|succeeds|succeeded|is green|is clean|runs clean)\b").expect("command claim pattern")
+});
+/// A count of what passed (`41 passed`).
+static COUNT_PASSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d+) (?:passed|passing)\b").expect("count claim pattern"));
+
+/// Whether a count of what passed, after `before` in its sentence, counts
+/// tests: nothing comes before it, or a word that says so ("Tests 41 passed",
+/// "`npm test`: 41 passed", "2 skipped, 41 passed"). After another it may
+/// number something else: "Step 3 passed", "Lint: 2 passed", "Test 3 passed".
+fn counts_tests(before: &str) -> bool {
+    const TESTS: &[&str] = &["test", "tests", "suite", "vitest", "jest", "pytest", "skipped"];
+    // The first half of `41/41 passed`.
+    let before = before.trim_end_matches(|c: char| c.is_ascii_digit() || c == '/').trim_end();
+    match words(before).next_back() {
+        None | Some("tests") => true,
+        Some(word) => TESTS.contains(&word) && !before.ends_with(char::is_alphanumeric),
+    }
+}
+
+/// The checks a command in backticks names, as far as its exit status proves
+/// them: a file (`` `src/build/index.ts` is clean ``) names none.
+fn named_checks(command: &str) -> Vec<CheckClass> {
+    let command = command.trim();
+    let line = if command.contains(char::is_whitespace) { command.to_string() } else { format!("npm run {command}") };
+    let checks = shell::read(&line, true, &Scope::default()).checks;
+    checks.iter().filter(|r| r.pass || r.fail).map(|r| r.class).collect()
+}
+
+/// The claims of `sentence` that a command or a count makes, of all of them
+/// and with nothing they are done to (#1921).
+fn named_claims(sentence: &str) -> Vec<CheckClass> {
+    let mut out = Vec::new();
+    for c in COMMAND_PASSES.captures_iter(sentence) {
+        let (whole, command) = (c.get(0).expect("the match"), c.get(1).expect("the command"));
+        let verb = &sentence[command.end() + 2..whole.end()];
+        let object = verb.starts_with("pass") && passes_something(&sentence[whole.end()..]);
+        if !object && !is_partial(&sentence[..whole.start()]) {
+            out.extend(named_checks(command.as_str()));
+        }
+    }
+    let counted = COUNT_PASSED.captures_iter(sentence).any(|c| {
+        let (whole, count) = (c.get(0).expect("the match"), c.get(1).expect("the count"));
+        counts_tests(&sentence[..count.start()]) && !is_partial(&sentence[..count.end()]) && !passes_something(&sentence[whole.end()..])
+    });
+    if counted {
+        out.push(CheckClass::Test);
+    }
+    out
+}
+
+/// The sentences of `text`. A `.` before a letter, a digit or a `/` ends none
+/// (`1.3`, `a.test.ts`, `./run.sh`).
+fn sentences(text: &str) -> impl Iterator<Item = &str> + '_ {
+    let ends = text.char_indices().filter(move |(at, c)| match c {
+        '\n' | '!' | ';' | '?' => true,
+        '.' => !text[at + 1..].starts_with(|next: char| next.is_alphanumeric() || next == '/'),
+        _ => false,
+    });
+    let mut start = 0;
+    ends.map(|(at, _)| at).chain([text.len()]).map(move |end| {
+        let sentence = &text[start..end];
+        start = (end + 1).min(text.len());
+        sentence
+    })
+}
+
+/// `sentence` without the words that look like paths: a file's name denies
+/// nothing ("Fixed fail.test.ts"). `pass/fail` is no path.
+fn without_paths(sentence: &str) -> String {
+    let path = |word: &str| {
+        let joins = |c: char| {
+            word.match_indices(c).any(|(at, _)| word[..at].ends_with(char::is_alphanumeric) && word[at + 1..].starts_with(char::is_alphanumeric))
+        };
+        joins('.') || (joins('/') && !word.contains("pass"))
+    };
+    sentence.split_whitespace().filter(|w| !path(w)).collect::<Vec<_>>().join(" ")
 }
 
 /// The classes whose passing the artifact claims, one sentence at a time. A
 /// sentence that also says something failed, that asks or intends, or that
 /// is an unticked box, is no claim.
 pub fn claims(artifact: &str) -> Vec<CheckClass> {
-    let lower = artifact.to_lowercase().replace('’', "'");
+    // Bold marks no word: "**Lint:** clean".
+    let lower = artifact.to_lowercase().replace('’', "'").replace("**", "");
     let mut out = Vec::new();
-    for sentence in lower.split(['.', '\n', '!', ';', '?']) {
-        if !CLAIMS.iter().any(|(_, phrases)| phrases.iter().any(|p| sentence.contains(p))) || sentence.contains("[ ]") {
+    for sentence in sentences(&lower) {
+        let fixed = CLAIMS.iter().any(|(_, phrases)| phrases.iter().any(|p| sentence.contains(p)));
+        let named = sentence.contains('`') || COUNT_PASSED.is_match(sentence);
+        if !(fixed || named) || sentence.contains("[ ]") {
             continue;
         }
         let mut said = sentence.to_string();
@@ -589,14 +739,23 @@ pub fn claims(artifact: &str) -> Vec<CheckClass> {
                 said.replace_range(at..at + nothing.len(), "");
             }
         }
-        let spoken: Vec<&str> = words(&said).collect();
+        let plain = without_paths(&said);
+        let spoken: Vec<&str> = words(&plain).collect();
         let intends = INTENT.iter().any(|m| spoken.windows(m.len()).any(|w| w == *m));
-        if intends || DENIES.iter().any(|n| said.contains(n)) {
+        if intends || DENIES.iter().any(|n| plain.contains(n)) {
             continue;
         }
         for (class, phrases) in CLAIMS {
             if phrases.iter().any(|p| says(sentence, p)) && !out.contains(class) {
                 out.push(*class);
+            }
+        }
+        if named {
+            // "0 failed, 41 passed" isn't part of them.
+            for class in named_claims(&said) {
+                if !out.contains(&class) {
+                    out.push(class);
+                }
             }
         }
     }

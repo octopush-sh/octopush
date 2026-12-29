@@ -1,5 +1,8 @@
 // Beside a halt on repo hooks the run began with off (#1822): what would run
 // there now, with "Run with these", so the stage can go on when it is re-run.
+// The note is read as the stage checks it, from what the run keeps off, so it
+// approves exactly what the stage asks for (#2083). Config that can't be read
+// gives no note: the halt's reason says what to fix.
 import { useEffect, useState } from "react";
 import { ipc, type RepoHooksNotice, type Run, type RunStage } from "../../lib/ipc";
 import { repoHooksApproval, repoHooksApproves } from "../../lib/repoHooks";
@@ -10,11 +13,11 @@ export function RepoHooksHalt({ run, stage, workspacePath }: { run: Run; stage: 
   const [notice, setNotice] = useState<RepoHooksNotice | null>(null);
   useEffect(() => {
     let alive = true;
-    ipc.repoHooksNotice(workspacePath, run.workspaceId)
+    ipc.repoHooksHaltNotice(run.id, workspacePath)
       .then((n) => { if (alive) setNotice(n); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [workspacePath, run.workspaceId]);
+  }, [workspacePath, run.id]);
   const approval = notice ? repoHooksApproval(notice) : "none";
   if (!notice?.projectId || approval === "none") return null;
   const { projectId } = notice;

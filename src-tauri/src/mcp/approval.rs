@@ -47,9 +47,8 @@ pub struct DbApprovals(pub Arc<parking_lot::Mutex<crate::db::Db>>);
 
 impl ProjectApprovals for DbApprovals {
     fn approved(&self, worktree: &Path, server: &str, hash: &str) -> Option<bool> {
-        let db = self.0.lock();
-        let project = db.project_id_for_worktree(&worktree.to_string_lossy()).ok()??;
-        db.project_mcp_approval(&project, server).ok()?.map(|h| h == hash)
+        let project = crate::workspace::project_at(&self.0, &worktree.to_string_lossy()).ok()??;
+        self.0.lock().project_mcp_approval(&project, server).ok()?.map(|h| h == hash)
     }
 }
 
@@ -262,12 +261,10 @@ pub fn approve(
     if !current.is_some_and(|s| s.hash == hash && s.state != ProjectServerState::Clash) {
         return Err(format!("{server} changed since it was shown, so it wasn't approved. Review it again."));
     }
-    let db = db.lock();
-    let project = db
-        .project_id_for_worktree(&worktree.to_string_lossy())
+    let project = crate::workspace::project_at(db, &worktree.to_string_lossy())
         .map_err(|e| e.to_string())?
         .ok_or("This worktree belongs to no project.")?;
-    db.approve_project_mcp_server(&project, server, hash).map_err(|e| e.to_string())
+    db.lock().approve_project_mcp_server(&project, server, hash).map_err(|e| e.to_string())
 }
 
 /// Forget the approval of `server` in `project_id` and stop it if it runs,

@@ -23,14 +23,29 @@ export const GENESIS_STOPWORDS = new Set([
   "lets", "some", "new", "app", "apps", "application", "project", "program",
   "software", "tool", "thing", "something", "which", "can", "will", "should",
   "me", "us",
+  "de", "del", "la", "las", "el", "los", "lo", "un", "una", "unos", "unas",
+  "para", "por", "que", "con", "en", "al", "y", "o", "mi", "mis", "tu", "tus",
+  "su", "sus", "se", "te", "como", "quiero", "necesito", "crear", "crea",
+  "hacer", "haz", "construir", "construye", "nueva", "nuevo", "aplicacion",
+  "proyecto", "programa", "herramienta", "algo",
 ]);
 
-/** Keep ASCII word chars only, lowercased, and bounded so a giant no-whitespace
- *  paste (URL, hash) can't blow past the filesystem's ~255-byte name limit.
- *  Mirrored by `workspace::clean_token` in Rust. */
+/** Latin letters Unicode NFD doesn't split into a base letter and a mark,
+ *  spelled the usual plain way. Mirrored by `workspace::plain_letter`. */
+const PLAIN_LETTERS: Record<string, string> = {
+  "ß": "ss", "ø": "o", "ł": "l", "æ": "ae", "œ": "oe", "đ": "d", "ð": "d", "þ": "th", "ı": "i",
+};
+
+/** Lowercased, accents taken off (`página` → `pagina`, `straße` → `strasse`),
+ *  then ASCII word chars only, and bounded so a giant no-whitespace paste
+ *  (URL, hash) can't blow past the filesystem's ~255-byte name limit. Letters
+ *  outside the Latin script are dropped. Mirrored by `workspace::clean_token`. */
 export function cleanToken(t: string): string {
   return t
     .toLowerCase()
+    .normalize("NFD")
+    .replace(/[ßøłæœđðþı]/g, (c) => PLAIN_LETTERS[c])
+    // Drops the marks NFD split off, with everything else outside ASCII.
     .replace(/[^a-z0-9]+/g, "")
     .slice(0, 24);
 }

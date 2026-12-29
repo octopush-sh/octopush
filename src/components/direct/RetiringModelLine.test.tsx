@@ -83,6 +83,7 @@ describe("RetiringModelLine", () => {
   it("switches only after the user confirms, and saves only that crew", async () => {
     const onSwitched = vi.fn();
     const p = crew("p", [stage(0, "claude-sonnet-4-5-20250929"), stage(1, "claude-opus-5-5", "claude-sonnet-4-5")]);
+    ipcMock.listPipelines.mockResolvedValue([p]);
     render(<RetiringModelLine pipeline={p} overrides={{}} onSwitched={onSwitched} />);
     fireEvent.click(await screen.findByRole("button", { name: "Switch to Sonnet 5.5" }));
     expect(ipcMock.savePipeline).not.toHaveBeenCalled();
@@ -92,6 +93,8 @@ describe("RetiringModelLine", () => {
     await waitFor(() => expect(onSwitched).toHaveBeenCalledWith(
       "p", expect.arrayContaining(["claude-sonnet-4-5-20250929", "claude-sonnet-4-5"]), "claude-sonnet-5-5",
     ));
+    // Read again before the save; unchanged, so it goes through.
+    expect(ipcMock.listPipelines).toHaveBeenCalled();
     expect(ipcMock.savePipeline).toHaveBeenCalledTimes(1);
     const draft = ipcMock.savePipeline.mock.calls[0][0];
     expect(draft.pipelineId).toBe("p");
@@ -109,6 +112,7 @@ describe("RetiringModelLine", () => {
 
   it("a builtin is forked and the new crew reported", async () => {
     ipcMock.savePipeline.mockResolvedValue("fork-1");
+    ipcMock.listPipelines.mockResolvedValue([crew("b", [stage(0, "claude-sonnet-4-5")], true)]);
     const onSwitched = vi.fn();
     render(<RetiringModelLine pipeline={crew("b", [stage(0, "claude-sonnet-4-5")], true)} overrides={{}} onSwitched={onSwitched} />);
     fireEvent.click(await screen.findByRole("button", { name: "Switch to Sonnet 5.5" }));
@@ -119,6 +123,7 @@ describe("RetiringModelLine", () => {
 
   it("a refused save says so and keeps the line", async () => {
     ipcMock.savePipeline.mockRejectedValue(new Error("other: a stage needs a model"));
+    ipcMock.listPipelines.mockResolvedValue([crew("p", [stage(0, "claude-sonnet-4-5")])]);
     render(<RetiringModelLine pipeline={crew("p", [stage(0, "claude-sonnet-4-5")])} overrides={{}} onSwitched={vi.fn()} />);
     fireEvent.click(await screen.findByRole("button", { name: "Switch to Sonnet 5.5" }));
     fireEvent.click(screen.getByRole("button", { name: "Switch this crew" }));
@@ -126,6 +131,26 @@ describe("RetiringModelLine", () => {
       expect.objectContaining({ title: "Couldn't switch this crew", body: "a stage needs a model" }),
     ));
     expect(screen.getByTestId("launcher-model-retirement")).toBeInTheDocument();
+  });
+
+  it("writes nothing over a crew changed or deleted since the launcher read it, and keeps the confirm", async () => {
+    const resaved = { ...stage(0, "claude-sonnet-4-5"), id: "resaved", customName: "Build" };
+    for (const [list, body] of [
+      [[crew("p", [resaved])], "This crew changed since the launcher read it. Check it and switch it again."],
+      [[], "This crew was deleted since the launcher read it."],
+    ] as const) {
+      vi.clearAllMocks();
+      ipcMock.listPipelines.mockResolvedValue(list);
+      const onSwitched = vi.fn();
+      const { unmount } = render(<RetiringModelLine pipeline={crew("p", [stage(0, "claude-sonnet-4-5")])} overrides={{}} onSwitched={onSwitched} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Switch to Sonnet 5.5" }));
+      fireEvent.click(screen.getByRole("button", { name: "Switch this crew" }));
+      await waitFor(() => expect(toastMock.pushToast).toHaveBeenCalledWith({ level: "error", title: "Couldn't switch this crew", body }));
+      expect(ipcMock.savePipeline).not.toHaveBeenCalled();
+      expect(onSwitched).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.getByRole("button", { name: "Switch this crew" })).toBeEnabled());
+      unmount();
+    }
   });
 
   it("a Vertex model past its date names the platform, offers no switch and says Begin waits", async () => {
