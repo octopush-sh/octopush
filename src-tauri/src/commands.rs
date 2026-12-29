@@ -8569,9 +8569,11 @@ pub(crate) fn commit_with_trailers(
 pub struct BranchPr {
     pub branch: String,
     pub pr: crate::github::Pr,
+    /// The commit its head was at.
+    pub head: Option<String>,
 }
 
-/// Parse `gh pr list --json number,title,url,state,isDraft,headRefName` output
+/// Parse `gh pr list --json number,title,url,state,isDraft,headRefName,headRefOid` output
 /// (a JSON array) into branch→PR pairs. Pure (no IO), unit-testable. Skips
 /// entries without a headRefName; normalises gh's UPPERCASE `state`.
 pub(crate) fn parse_open_pr_list(values: &[serde_json::Value]) -> Vec<BranchPr> {
@@ -8586,6 +8588,7 @@ pub(crate) fn parse_open_pr_list(values: &[serde_json::Value]) -> Vec<BranchPr> 
             Some(BranchPr {
                 branch,
                 pr: crate::github::pr_from_json(&pr_val),
+                head: v.get("headRefOid").and_then(|o| o.as_str()).map(String::from),
             })
         })
         .collect()
@@ -8602,7 +8605,7 @@ pub(crate) fn parse_open_pr_list(values: &[serde_json::Value]) -> Vec<BranchPr> 
 #[tauri::command]
 pub async fn list_prs(path: String) -> AppResult<Vec<crate::github::PrInfo>> {
     let path = expand_tilde(&path);
-    let stdout = run_gh_in(&path, "gh pr list --json number,title,headRefName,author --limit 30").await?;
+    let stdout = run_gh_in(&path, "gh pr list --json number,title,headRefName,author,url --limit 30").await?;
     crate::github::pr_infos_from_json(&stdout)
         .map_err(|e| AppError::Other(format!("GitHub CLI returned unexpected output: {e}")))
 }
@@ -8797,48 +8800,30 @@ pub async fn create_pull_request_in(
     Ok(pr)
 }
 
-/// Make a PR's head ref available as a local branch so it can serve as a
-/// workspace base. No-op when the branch already exists locally; otherwise
-/// `git fetch origin pull/<n>/head:<headRefName>` in the login shell (works
-/// for same-repo and fork PRs alike — GitHub exposes every PR head under
-/// `pull/<n>/head` regardless of where the branch lives).
+/// Pick pull request `number` for a mission to start from: the branch that has
+/// its head as it is now ([`crate::pick_pr::pick`]).
 #[tauri::command]
 pub async fn ensure_pr_branch(
     path: String,
     number: u64,
     head_ref_name: String,
-) -> AppResult<()> {
-    let path = expand_tilde(&path);
+    url: Option<String>,
+    only_if_open: bool,
+) -> AppResult<crate::pick_pr::Picked> {
+    let pull = crate::pick_pr::Pull { number, head_ref_name, url };
+    crate::pick_pr::pick(std::path::Path::new(&expand_tilde(&path)), &pull, only_if_open, crate::pick_pr::LIMIT).await
+}
 
-    // Already fetched (or it's a same-repo branch the user has locally)?
-    // Scoped so the !Send `Repository` handle drops before any await.
-    {
-        if let Ok(repo) = crate::git_ops::open_repo(std::path::Path::new(&path)) {
-            if repo
-                .find_reference(&format!("refs/heads/{head_ref_name}"))
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-    }
-
-    let _guard = crate::git_lock::git_lock(&path).await;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = crate::github::pr_fetch_command(number, &head_ref_name)?;
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(&cmd)
-        .current_dir(&path)
-        .output()
-        .map_err(|e| AppError::Other(format!("failed to spawn git fetch: {e}")))?;
-
-    if !output.status.success() {
-        let combined = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return Err(AppError::Other(format!(
-            "fetching the head of PR #{number} failed: {combined}"
-        )));
-    }
-    Ok(())
+/// The first of `branches`, or a later one that has all its commits and more,
+/// and whether it has `commit` ([`crate::git_ops::freshest_branch`]). Reads
+/// what is on this Mac and nothing else.
+#[tauri::command]
+pub async fn freshest_branch(
+    path: String,
+    branches: Vec<String>,
+    commit: Option<String>,
+) -> AppResult<crate::git_ops::FreshBranch> {
+    crate::git_ops::freshest_branch(std::path::Path::new(&expand_tilde(&path)), &branches, commit.as_deref())
 }
 
 /// Ask the `gh` CLI for the most recent PR on `branch` (any state). Returns
@@ -9173,7 +9158,7 @@ pub async fn pr_failed_check_logs(workspace_path: String, run_ids: Vec<u64>) -> 
 pub async fn open_prs_for_project(project_path: String) -> AppResult<Vec<BranchPr>> {
     let project_path = expand_tilde(&project_path);
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let cmd = "gh pr list --state open --json number,title,url,state,isDraft,headRefName --limit 200";
+    let cmd = "gh pr list --state open --json number,title,url,state,isDraft,headRefName,headRefOid --limit 200";
     let output = match tokio::process::Command::new(&shell)
         .arg("-l")
         .arg("-c")
@@ -9221,7 +9206,7 @@ pub(crate) fn parse_merged_heads(values: &[serde_json::Value]) -> MergedHeads {
         if oid.is_empty() {
             continue;
         }
-        let Some(BranchPr { branch, pr }) = parse_open_pr_list(std::slice::from_ref(v)).pop() else {
+        let Some(BranchPr { branch, pr, .. }) = parse_open_pr_list(std::slice::from_ref(v)).pop() else {
             continue;
         };
         out.entry(branch).or_insert((oid.to_string(), pr));
@@ -9424,10 +9409,10 @@ pub async fn archive_merged_workspaces(
     Ok(out)
 }
 
-/// The login-shell command `push_branch` runs for `branch`. The branch is
-/// single-quoted with `git_ops::quote_git_ref`, so it must pass
-/// `git_ops::is_git_ref_arg` first (a branch git lets exist, like `-x`, is
-/// refused before a shell runs, without echoing the name).
+/// The login-shell command `push_branch` runs for `branch`, both ends given as
+/// whole refs. The branch is single-quoted with `git_ops::quote_git_ref`, so it
+/// must pass `git_ops::is_git_ref_arg` first (a branch git lets exist, like
+/// `-x`, is refused before a shell runs, without echoing the name).
 pub fn push_command(branch: &str) -> AppResult<String> {
     if !crate::git_ops::is_git_ref_arg(branch) {
         return Err(AppError::Other(
@@ -9437,7 +9422,7 @@ pub fn push_command(branch: &str) -> AppResult<String> {
     Ok(format!(
         "git push --set-upstream {} {} 2>&1",
         crate::secret_scan::PUSH_REMOTE,
-        crate::git_ops::quote_git_ref(branch)
+        crate::git_ops::quote_git_ref(&format!("refs/heads/{branch}:refs/heads/{branch}"))
     ))
 }
 
@@ -9474,17 +9459,8 @@ pub async fn push_branch_in(
         .await?;
     }
 
-    // Read current branch shorthand to pass as upstream target.
-    let branch_out = crate::own_git::own_git(&workspace_path)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .map_err(|e| AppError::Other(format!("failed to read branch: {e}")))?;
-    let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
-    if branch.is_empty() || branch == "HEAD" {
-        return Err(AppError::Other(
-            "cannot push: not on a named branch".into(),
-        ));
-    }
+    let branch = crate::git_ops::head_branch(std::path::Path::new(&workspace_path))
+        .ok_or_else(|| AppError::Other("cannot push: not on a named branch".into()))?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let cmd = push_command(&branch)?;

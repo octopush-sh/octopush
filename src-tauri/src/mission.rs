@@ -10,7 +10,7 @@ use crate::error::{AppError, AppResult};
 /// The intent taxonomy. `build`/`fix` are code missions (worktree default);
 /// `review`/`probe`/`design`/`perf`/`ops` arrive with later movements but the
 /// enum is validated from day one so the data model never holds a stray value.
-/// `test` tests a ticket in a disposable checkout and ends in a report
+/// `test` tests a ticket on a branch of its own and ends in a report
 /// (#1238). A purpose is a preset: it picks a crew, a brief, a checkout and
 /// whether a report is offered, never what an agent may do (#2155).
 pub const INTENTS: &[&str] = &["build", "fix", "review", "probe", "design", "perf", "ops", "test"];
@@ -32,7 +32,8 @@ pub fn validate_status(status: &str) -> AppResult<()> {
 }
 
 /// Validate the intent + git-isolation axes a caller may pass (execution
-/// isolation is always `none` at creation time). `create_workspace` calls this
+/// isolation is always `none` at creation time). Any intent takes any
+/// checkout but one pair (`validate`, #2155). `create_workspace` calls this
 /// BEFORE creating any workspace/worktree, so a bad axis can't strand an
 /// orphaned workspace with no mission.
 pub fn validate_axes(intent: &str, git_isolation: &str) -> AppResult<()> {
@@ -87,17 +88,16 @@ fn validate(intent: &str, git_isolation: &str, exec_isolation: &str) -> AppResul
     if !GIT_ISOLATIONS.contains(&git_isolation) {
         return Err(AppError::Other(format!("unknown git isolation '{git_isolation}'")));
     }
-    // New missions only: a row stored before this rule keeps loading, and a
-    // non-delivering one on a writer checkout still ends in a report.
-    if intent == "test" && git_isolation != "ephemeral" {
-        return Err(AppError::Other(format!(
-            "a 'test' mission runs in a throwaway checkout, so its git isolation must be 'ephemeral' (got '{git_isolation}')"
-        )));
-    }
-    if !delivers(intent) && matches!(git_isolation, "worktree" | "pr") {
-        return Err(AppError::Other(format!(
-            "a '{intent}' mission delivers nothing, so its git isolation must be 'readonly' or 'ephemeral' (got '{git_isolation}')"
-        )));
+    // A purpose picks no checkout (#2155), with one exception that a Routine
+    // rests on: its runs in a test mission ship nothing, and a `readonly`
+    // mission only keeps them from writing files (`routines_ship_nothing`,
+    // `launch::run_git_isolation`). New missions only: a stored row loads.
+    if intent == "test" && git_isolation == "readonly" {
+        return Err(AppError::Other(
+            "a 'test' mission can't be 'readonly': a Routine's runs in one ship nothing, which 'readonly' doesn't hold them to. \
+             Use 'worktree', 'pr' or 'ephemeral'."
+                .into(),
+        ));
     }
     if !EXEC_ISOLATIONS.contains(&exec_isolation) {
         return Err(AppError::Other(format!("unknown exec isolation '{exec_isolation}'")));
@@ -216,32 +216,39 @@ mod tests {
                 assert_eq!(delivers(intent), delivering, "{intent}");
                 assert_eq!(reports_findings(intent), !delivering, "{intent}");
                 assert_eq!(routines_ship_nothing(intent, git), !delivering && *git != "readonly", "{intent} on {git}");
-                let allowed = match *intent {
-                    "test" => *git == "ephemeral",
-                    _ if delivering => true,
-                    _ => matches!(*git, "readonly" | "ephemeral"),
-                };
+                // A purpose picks no checkout (#2155), but for the one pair
+                // that would let a Routine's run in a test mission ship.
+                let allowed = (*intent, *git) != ("test", "readonly");
                 let result = validate_axes(intent, git);
                 assert_eq!(result.is_ok(), allowed, "{intent} on {git}: {result:?}");
                 if let Err(e) = result {
                     assert!(e.to_string().contains(&format!("'{intent}' mission")), "the error names the intent: {e}");
+                }
+                if *intent == "test" && allowed {
+                    assert!(routines_ship_nothing(intent, git), "every test mission holds a Routine's run: {git}");
                 }
             }
         }
         assert!(routines_ship_nothing("test", "ephemeral") && !routines_ship_nothing("build", "ephemeral"));
     }
 
-    /// A row `octopush-mcp` could store before the rule (`review` on its own
-    /// worktree) still loads, and still ends in a report.
+    /// A `review` on a worktree of its own ends in a report, and a Routine's
+    /// runs there ship nothing, as on `ephemeral`: made now, or stored by a
+    /// version that had no such rule. So does a stored `test` on `readonly`
+    /// load, which a new mission can't be.
     #[test]
-    fn a_stored_review_on_a_worktree_still_reports() {
+    fn a_review_on_a_worktree_still_reports() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let db = Db::open(tmp.path()).unwrap();
         db.insert_project("p1", "P", "/tmp/octo-mission-posture").unwrap();
         db.insert_mission("m1", None, "p1", "review", "Old review", "active", None, "worktree", "none", "{}").unwrap();
         let m = db.get_mission("m1").unwrap().expect("the old row loads");
         assert!(reports_findings(&m.intent) && routines_ship_nothing(&m.intent, &m.git_isolation));
-        assert!(create(&db, "p1", "review", "New review", "worktree", "none", None, None).is_err(), "a new one is refused");
+        let new = create(&db, "p1", "review", "New review", "worktree", "none", None, None).unwrap();
+        assert!(reports_findings(&new.intent) && routines_ship_nothing(&new.intent, &new.git_isolation));
+        db.insert_mission("m2", None, "p1", "test", "Old test", "active", None, "readonly", "none", "{}").unwrap();
+        assert_eq!(db.get_mission("m2").unwrap().expect("the old row loads").git_isolation, "readonly");
+        assert!(create(&db, "p1", "test", "New test", "readonly", "none", None, None).is_err(), "a new one is refused");
     }
 
     /// A purpose is a preset (#2155): whatever a mission is for, and one made

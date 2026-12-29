@@ -9,7 +9,7 @@ export function wantsConductorPrefill(template: string | undefined): boolean {
   return !template?.trim();
 }
 
-/** The setup field's visible height, in lines (its `rows`). */
+/** The most lines the setup field shows at once (its `rows`). */
 export const SETUP_FIELD_ROWS = 6;
 
 /** A line longer than this wraps far enough to bury what follows it. */

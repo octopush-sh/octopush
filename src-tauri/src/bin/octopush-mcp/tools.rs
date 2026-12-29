@@ -248,7 +248,7 @@ pub fn tool_definitions() -> Value {
                     "projectId": { "type": "string" },
                     "title": { "type": "string" },
                     "intent": { "type": ["string", "null"], "description": "build | fix | review | probe | design | perf | ops | test. Default 'build'." },
-                    "gitIsolation": { "type": ["string", "null"], "description": "The checkout the mission is on, never a limit on what a person's agents may do in it: worktree | readonly (may share a workspace with other readonly missions) | ephemeral | pr. Defaults by intent: readonly for review, probe and perf; ephemeral for test; worktree otherwise. review, probe and perf take only readonly or ephemeral, and test only ephemeral." },
+                    "gitIsolation": { "type": ["string", "null"], "description": "The checkout the mission is on, never a limit on what a person's agents may do in it: worktree | readonly (may share a workspace with other readonly missions) | ephemeral | pr. Defaults by intent: readonly for review, probe and perf; ephemeral for test; worktree otherwise. A test mission takes any but readonly." },
                     "workspaceId": { "type": ["string", "null"], "description": "Optional workspace this mission owns (code missions). Omit for design/probe." },
                     "linkedIssueKey": { "type": ["string", "null"], "description": "Optional issue-tracker key." }
                 },
@@ -1047,8 +1047,8 @@ fn create_mission(db: &Db, args: &Value) -> Result<Value, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "build".to_string());
-    // An omitted git-state follows the intent, so a caller that names only
-    // `intent: review` still gets a mission that's allowed (#1239).
+    // An omitted git-state follows the intent: several review, spike or perf
+    // missions may share a workspace on `readonly` (#1239).
     let git_isolation = opt_str(args, "gitIsolation")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -2342,8 +2342,12 @@ mod tests {
             let payload = create_mission(&db, &json!({ "projectId": "p1", "title": "t", "intent": intent })).unwrap();
             assert_eq!(payload["mission"]["gitIsolation"], git, "{intent}");
         }
-        let err = create_mission(&db, &json!({ "projectId": "p1", "title": "t", "intent": "review", "gitIsolation": "worktree" })).unwrap_err();
-        assert!(err.contains("'review' mission"), "err: {err}");
+        // A purpose picks no checkout (#2155), but for the pair that would let
+        // a Routine's run in a test mission ship.
+        for (intent, git) in [("review", "worktree"), ("perf", "pr"), ("test", "worktree")] {
+            let payload = create_mission(&db, &json!({ "projectId": "p1", "title": "t", "intent": intent, "gitIsolation": git })).unwrap();
+            assert_eq!(payload["mission"]["gitIsolation"], git, "{intent}");
+        }
         let err = create_mission(&db, &json!({ "projectId": "p1", "title": "t", "intent": "test", "gitIsolation": "readonly" })).unwrap_err();
         assert!(err.contains("'test' mission"), "err: {err}");
     }

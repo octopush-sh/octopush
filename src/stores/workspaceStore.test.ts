@@ -692,6 +692,14 @@ describe("workspaceStore — prByWs", () => {
     expect(mockIpc.openPrsForProject).toHaveBeenCalledWith("/repo/p1");
   });
 
+  it("keeps the project's whole last read, the branches with no mission here included (#2155)", async () => {
+    useWorkspaceStore.setState({ workspacesByProjectId: { p1: [] }, openPrsByProject: { other: [] } });
+    const read = [{ branch: "ENG-42-sign-in", pr: { number: 42, title: "A", url: "u", isDraft: false, state: "open" } }];
+    mockIpc.openPrsForProject.mockResolvedValueOnce(read);
+    await useWorkspaceStore.getState().loadProjectPrs("p1", "/repo/p1");
+    expect(useWorkspaceStore.getState().openPrsByProject).toEqual({ other: [], p1: read });
+  });
+
   it("preserves prByWs entries from other projects", async () => {
     const a = makeWorkspace("p1", "alpha");
     useWorkspaceStore.setState({

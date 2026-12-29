@@ -69,6 +69,7 @@ pub mod talk_checkpoints;
 pub mod talk_draft;
 pub mod talk_guard;
 pub mod permissions;
+mod pick_pr;
 pub mod talk_procs;
 pub mod talk_shell;
 pub mod talk_stop;
@@ -541,6 +542,7 @@ pub fn run() {
             commands::pr_draft_context,
             commands::create_pull_request,
             commands::ensure_pr_branch,
+            commands::freshest_branch,
             // Workspace-wide file & text search
             commands::list_workspace_files,
             commands::search_workspace_text,

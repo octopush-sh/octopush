@@ -1058,6 +1058,7 @@ import type {
   BudgetStatus,
   BranchList,
   BranchPr,
+  FreshBranch,
   MergedArchive,
   MergedWorkspace,
   EditorChoice,
@@ -1096,6 +1097,7 @@ import type {
   Group,
   GroupScope,
   Pr,
+  PickedPr,
   PrInfo,
   ShipReadiness,
   PrDraftContext,
@@ -2303,10 +2305,17 @@ export const ipc = {
   retargetPullRequest: (workspacePath: string, number: number, base: string) =>
     invoke<void>("retarget_pull_request", { workspacePath, number, base }),
 
-  /** Fetch a PR's head ref as a local branch (no-op if it already exists),
-   *  so it can serve as the base of a new workspace. */
-  ensurePrBranch: (path: string, number: number, headRefName: string) =>
-    invoke<void>("ensure_pr_branch", { path, number, headRefName }),
+  /** Fetch a PR's head as it is now, from the repository its page (`url`)
+   *  names, and return the branch that has it, for a new workspace to start
+   *  from. Never moves a branch that is already here. `onlyIfOpen`: GitHub is
+   *  asked first, and one that isn't open any more isn't fetched. */
+  ensurePrBranch: (path: string, number: number, headRefName: string, url: string | null, onlyIfOpen: boolean) =>
+    invoke<PickedPr>("ensure_pr_branch", { path, number, headRefName, url, onlyIfOpen }),
+  /** The first of `branches`, or a later one that has all its commits and
+   *  more; one that went a separate way; and whether each has `commit`. Reads
+   *  this Mac only. */
+  freshestBranch: (path: string, branches: string[], commit: string | null) =>
+    invoke<FreshBranch>("freshest_branch", { path, branches, commit }),
 
   // ─── Test runner ──────────────────────────────────────────────
   runTestCommand: (workspacePath: string, command: string) =>

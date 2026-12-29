@@ -2,7 +2,7 @@
 
 Design for #2155, 2026-12-28, read against `main` at `980b72f8`.
 
-**Status.** Built: slice 1, and the half of slice 2 that a person meets every day. "What is built" below says what that covers and where it differs from the design. Slices 3 to 6, and the rest of slice 2, are not built.
+**Status.** Built: slice 1, the half of slice 2 that a person meets every day, and slice 3. "What is built" below says what that covers and where it differs from the design. Slices 4 to 6, and the rest of slice 2, are not built.
 
 ## The problem
 
@@ -79,7 +79,7 @@ Slice 1 as written below, and from slice 2: a read-only mission no longer decide
 - **A Routine's run in a mission that can't be read counts as held**; so does one whose stamp can't be read while it is watched.
 - **The report is offered whatever the checkout** (`mission::reports_findings`), so a `readonly` mission ends in one too. The table that holds a Routine's run is `mission::routines_ship_nothing`, and leaves `readonly` out, since the sandbox confines it.
 - **Sessions that outlive the update go on where they are.** No terminal is restarted. The `barrier` helper and the guard's hook answer by who called (`ship_barrier::Caller`): a stage's processes carry the run's mark and are started by the app or the run's worker, and a person's shells are started by the PTY daemon. What can't be read is held, and a terminal is then told to open a new one. Two things stay until the session is opened again: a terminal doesn't get back the tokens its start removed, and a running Claude Code keeps the deny rules it read when it started, which one line says when a call meets them.
-- **The wizard has no checkout choice** for Review, Spike, Perf and Test a ticket. The design offered a kept or a throwaway checkout, but nothing in the app marks a mission done, so the two would have been the same thing under two names. All four store `ephemeral` and have a branch and a folder of their own, which the preview under Branch says. The steps are as they were. `create_mission` over MCP still defaults to `readonly` for a review, spike or perf mission, because several on that value may share a workspace.
+- **The wizard has no checkout choice** for Review, Spike, Perf and Test a ticket. The design offered a kept or a throwaway checkout, but nothing in the app marks a mission done, so the two would have been the same thing under two names. All four store `ephemeral` and have a branch and a folder of their own, which the preview under Branch says. (Since slice 3 they store `worktree`, as Build and Fix do.) `create_mission` over MCP still defaults to `readonly` for a review, spike or perf mission, because several on that value may share a workspace.
 - **`create_workspace` over MCP keeps the mission it finds** unless an intent is given, so a default nobody asked for can't turn a test into a build and drop its report.
 - **Refusals say "this run ships nothing"**, since the run carries the hold.
 
@@ -98,7 +98,14 @@ What could go wrong: a site that should read the run reads the workspace and loo
 
 **Slice 2 (touches unattended runs; the everyday half is built, see above).** Read-only stops locking: `sandbox_write_roots` and `permissions::forced` no longer read `readonly` for attended work; a Routine's run keeps it. `loosens` is deleted. The wizard choice goes.
 
-**Slice 3 (not built).** The two-step wizard. `mission::validate` drops its purpose-to-checkout rules.
+**Slice 3 (built).** The two-step wizard. `mission::validate` drops its purpose-to-checkout rules. Where the code differs from the design:
+
+- **One rule stays: a new test mission can't be `readonly`.** A Routine's run is held through its workspace's mission, and `readonly` holds it to less than a test mission does: it confines what the run writes and doesn't refuse a push, a Codex stage or an Action stage. Slice 4 frees it.
+- **The step is skipped only when the purpose is known**, which is **Test this ticket**. "As today" was wrong: it was never skipped. **Create workspace** on a ticket still asks.
+- **Build and Fix lose "Ephemeral" too**, and the wizard stores `worktree`, or `pr`, for every purpose. Nothing marks a mission done, so nothing archived an ephemeral worktree: the commands that would (`archive_mission`, and `update_mission` with a status) are never called by the app.
+- **The first step has no Continue**: a card is its own way on.
+- **Begin waits for what the sheet shows.** With one click between the menu and the mission, it could start from the default branch before the ticket's was read, or run a repo's own setup script unseen. Going back or changing anything takes a waiting Begin back, and a repo's script is said, shown and focused, with a second in which Begin does nothing.
+- **Testing a ticket again starts from the fix.** `test/<KEY>` carries the ticket's key, so it used to win over the ticket's own branch, and a pull request picked once was never fetched again. The next test is `test/<KEY>-2`, in a folder of its own.
 
 **Slice 4 (not built; touches unattended runs).** A Routine carries its own posture, stamped on `runs.posture`; set once from its fixed workspace's mission when the column is added. After this nothing reads the intent for permission.
 

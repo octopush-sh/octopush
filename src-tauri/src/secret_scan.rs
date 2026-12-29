@@ -3245,11 +3245,9 @@ fn pr_merge_base(repo: &Repository, base: &str, head: Oid) -> Option<Oid> {
         return None;
     }
     let mut refs: Vec<String> =
-        target.base_remote.iter().map(|r| format!("{r}/{}", target.base_branch)).collect();
-    refs.push(target.base_branch.clone());
-    refs.push(base.to_string());
-    refs.iter()
-        .find_map(|r| repo.revparse_single(r).ok().and_then(|o| o.peel_to_commit().ok()))
+        target.base_remote.iter().map(|r| format!("refs/remotes/{r}/{}", target.base_branch)).collect();
+    refs.extend([format!("refs/heads/{}", target.base_branch), format!("refs/heads/{base}"), format!("refs/remotes/{base}")]);
+    crate::git_ops::commit_at(repo, &refs)
         .and_then(|c| merge_base(repo, c.id(), head))
 }
 

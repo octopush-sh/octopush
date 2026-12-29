@@ -3827,7 +3827,7 @@ mod pr_state_tests {
     fn parse_open_pr_list_maps_branch_and_normalises_state() {
         use crate::commands::parse_open_pr_list;
         let json = serde_json::json!([
-            { "number": 7, "title": "Feat", "url": "https://x/7", "state": "OPEN", "isDraft": false, "headRefName": "feat/a" },
+            { "number": 7, "title": "Feat", "url": "https://x/7", "state": "OPEN", "isDraft": false, "headRefName": "feat/a", "headRefOid": "abc123" },
             { "number": 8, "title": "WIP",  "url": "https://x/8", "state": "OPEN", "isDraft": true,  "headRefName": "feat/b" },
             { "number": 9, "title": "no-branch", "url": "https://x/9", "state": "OPEN", "isDraft": false }
         ]);
@@ -3836,6 +3836,7 @@ mod pr_state_tests {
         assert_eq!(out[0].branch, "feat/a");
         assert_eq!(out[0].pr.number, 7);
         assert_eq!(out[1].branch, "feat/b");
+        assert_eq!((out[0].head.as_deref(), out[1].head.as_deref()), (Some("abc123"), None));
     }
 
     #[test]
@@ -6618,6 +6619,11 @@ mod orchestrator_tests {
             ("test", "ephemeral", true, false),
             ("review", "ephemeral", true, false),
             ("review", "worktree", true, false),
+            // What the wizard stores since a purpose picks no checkout.
+            ("test", "worktree", true, false),
+            ("test", "pr", true, false),
+            ("probe", "worktree", true, false),
+            ("perf", "pr", true, false),
             ("review", "readonly", false, true),
             ("perf", "readonly", false, true),
         ] {
@@ -21193,7 +21199,7 @@ mod ai_token_event_tests {
 
 #[cfg(test)]
 mod workspace_from_pr_tests {
-    use crate::github::{pr_fetch_command, pr_infos_from_json};
+    use crate::github::pr_infos_from_json;
 
     #[test]
     fn parses_a_gh_pr_list_fixture() {
@@ -21201,6 +21207,7 @@ mod workspace_from_pr_tests {
         // author is an object with a `login` (and may be absent entirely).
         let raw = r#"[
             {"number": 42, "title": "Add dark mode", "headRefName": "feat/dark-mode",
+             "url": "https://github.com/sample/shop/pull/42",
              "author": {"id": "U_1", "is_bot": false, "login": "octocat", "name": "The Octocat"}},
             {"number": 7, "title": "Fix checkout bug", "headRefName": "fix/checkout"}
         ]"#;
@@ -21212,6 +21219,7 @@ mod workspace_from_pr_tests {
         assert_eq!(prs[0].author.as_deref(), Some("octocat"));
         assert_eq!(prs[1].number, 7);
         assert_eq!(prs[1].author, None);
+        assert_eq!((prs[0].url.as_deref(), prs[1].url.as_deref()), (Some("https://github.com/sample/shop/pull/42"), None));
     }
 
     #[test]
@@ -21245,74 +21253,11 @@ mod workspace_from_pr_tests {
     }
 
     #[test]
-    fn fetch_command_targets_the_pr_head_ref() {
-        assert_eq!(
-            pr_fetch_command(42, "feat/dark-mode").unwrap(),
-            "git fetch origin 'pull/42/head:feat/dark-mode' 2>&1",
-        );
-    }
-
-    #[test]
-    fn fetch_command_escapes_single_quotes_in_the_branch() {
-        assert_eq!(
-            pr_fetch_command(1, "weird'name").unwrap(),
-            "git fetch origin 'pull/1/head:weird'\\''name' 2>&1",
-        );
-    }
-
-    #[test]
-    fn fetch_command_refuses_a_head_ref_that_isnt_a_branch_name() {
-        for bad in ["a\\'; touch PWNED; echo '", "-x", "--upload-pack=touch PWNED", "a b", ""] {
-            let err = pr_fetch_command(9, bad).unwrap_err().to_string();
-            assert!(err.contains("isn't a valid branch name"), "{bad:?}: {err}");
-            assert!(err.contains("PR #9"), "{err}");
-            if !bad.is_empty() {
-                assert!(!err.contains(bad), "the error echoes {bad:?}: {err}");
-            }
-        }
-    }
-
-    #[test]
-    fn ensure_pr_branch_refuses_a_hostile_head_ref_before_the_shell() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::git_ops::init_repo(dir.path()).unwrap();
-        crate::git_ops::ensure_initial_commit(dir.path()).unwrap();
-        let hostile = "a\\'; touch PWNED; echo '";
-        let err = tauri::async_runtime::block_on(crate::commands::ensure_pr_branch(
-            dir.path().to_string_lossy().into(),
-            5,
-            hostile.into(),
-        ))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("isn't a valid branch name"), "{err}");
-        assert!(!err.contains(hostile), "{err}");
-        assert!(!dir.path().join("PWNED").exists());
-    }
-
-    #[test]
-    fn ensure_pr_branch_skips_the_fetch_when_the_branch_exists_locally() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::git_ops::init_repo(dir.path()).unwrap();
-        crate::git_ops::ensure_initial_commit(dir.path()).unwrap();
-        let base = crate::git_ops::default_branch(dir.path()).unwrap().unwrap();
-        crate::git_ops::create_branch(dir.path(), "feat/already-here", &base).unwrap();
-
-        // No `origin` remote exists, so a real fetch would fail — succeeding
-        // proves the local-branch short-circuit kicked in.
-        tauri::async_runtime::block_on(crate::commands::ensure_pr_branch(
-            dir.path().to_string_lossy().into(),
-            5,
-            "feat/already-here".into(),
-        ))
-        .unwrap();
-    }
-
-    #[test]
     fn pr_commands_are_registered_in_the_invoke_handler() {
         let lib = include_str!("lib.rs");
         assert!(lib.contains("commands::list_prs"));
         assert!(lib.contains("commands::ensure_pr_branch"));
+        assert!(lib.contains("commands::freshest_branch"));
     }
 }
 
@@ -31290,7 +31235,7 @@ mod secret_guard_tests {
     fn the_push_command_quotes_only_a_branch_name() {
         assert_eq!(
             crate::commands::push_command("feat/it's").unwrap(),
-            "git push --set-upstream origin 'feat/it'\\''s' 2>&1",
+            "git push --set-upstream origin 'refs/heads/feat/it'\\''s:refs/heads/feat/it'\\''s' 2>&1",
         );
         for bad in ["-x", "--force", "a\\'; touch PWNED; echo '", "a b", ""] {
             let err = crate::commands::push_command(bad).unwrap_err().to_string();
@@ -31298,6 +31243,55 @@ mod secret_guard_tests {
             if !bad.is_empty() {
                 assert!(!err.contains(bad), "the error echoes {bad:?}: {err}");
             }
+        }
+    }
+
+    /// The push goes from the branch HEAD is on to the one of that name,
+    /// beside others and tags that end the same way.
+    #[tokio::test]
+    async fn a_push_writes_the_branch_it_is_on_and_no_other_ref() {
+        let _s = SettingsGuard::new(serde_json::json!({ "secretGuardEnabled": false }));
+        for name in ["heads/main", "refs/heads/main", "v1", "tags/v1", "origin/main"] {
+            let (dir, repo) = repo();
+            let served = tempfile::tempdir().unwrap();
+            let theirs = git2::Repository::init_bare(served.path()).unwrap();
+            let refs = || -> Vec<(String, git2::Oid)> {
+                theirs.references().unwrap().map(|r| r.unwrap()).map(|r| (r.name().unwrap().to_string(), r.target().unwrap())).collect()
+            };
+            let first = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.remote("origin", &served.path().to_string_lossy()).unwrap();
+            repo.tag_lightweight("v1", first.as_object(), false).unwrap();
+            repo.find_remote("origin").unwrap().push(&["refs/heads/main:refs/heads/main", "refs/tags/v1:refs/tags/v1"], None).unwrap();
+            let before = refs();
+            assert_eq!(before.len(), 2);
+            repo.reference(&format!("refs/heads/{name}"), first.id(), false, "test").unwrap();
+            repo.set_head(&format!("refs/heads/{name}")).unwrap();
+            std::fs::write(dir.path().join("a.txt"), "more\n").unwrap();
+            let head = commit_all(&repo, "more");
+            crate::commands::push_branch_in(&no_mission(), dir.path().to_string_lossy().to_string(), None).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut after = refs();
+            after.retain(|r| !before.contains(r));
+            assert_eq!(after, [(format!("refs/heads/{name}"), head)], "{name}");
+            assert_eq!(refs().len(), 3, "{name}: none is gone or moved");
+        }
+    }
+
+    /// A pull request's base is a branch, beside a tag of the same name.
+    #[test]
+    fn a_pull_requests_base_is_the_branch_of_that_name() {
+        for (base, branch, tag) in [("dev", "refs/heads/dev", "dev"), ("dev", "refs/remotes/origin/dev", "origin/dev")] {
+            let (dir, repo) = repo();
+            repo.remote("origin", "https://github.com/sample/shop.git").unwrap();
+            let first = repo.head().unwrap().target().unwrap();
+            repo.reference(branch, first, false, "test").unwrap();
+            std::fs::write(dir.path().join("a.txt"), "more\n").unwrap();
+            let head = commit_all(&repo, "more");
+            repo.tag_lightweight(tag, &repo.find_object(head, None).unwrap(), false).unwrap();
+            assert_eq!(crate::collisions::resolve_merge_base(&repo, head, base), Some(first), "{branch}");
+            let (diff, commits) = crate::git_ops::branch_pr_context(dir.path(), base).unwrap();
+            assert!(diff.contains("a.txt"), "{branch}: {diff}");
+            assert_eq!(commits, ["more"], "{branch}");
+            assert_eq!(crate::secret_scan::pr_files(dir.path(), base).unwrap().files.len(), 1, "{branch}");
         }
     }
 

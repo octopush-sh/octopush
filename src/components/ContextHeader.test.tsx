@@ -1332,22 +1332,22 @@ describe("ContextHeader — the window bar's identity cluster (#1352)", () => {
         pr={{ number: 128, url: "u", title: "t", isDraft: false, state: "open" }}
       />,
     );
-    expect(screen.getByRole("img", { name: "Mission intent: test" })).toHaveAttribute("title", "Mission intent: test");
+    expect(screen.getByRole("img", { name: "Mission purpose: test" })).toHaveAttribute("title", "Mission purpose: test");
     expect(screen.getByRole("button", { name: "Open pull request #128 (open) in the browser" })).toBeInTheDocument();
   });
 
   it("opens with the intent's glyph, titled, and names the intent in the mission card", () => {
     render(<ContextHeader workspaceName="X" branch="feat/x" gitStatus={null} missionIntent="fix" missionId="m1" />);
-    expect(screen.getByTitle("Mission intent: fix").querySelector("svg")).toHaveAttribute("aria-hidden");
+    expect(screen.getByTitle("Mission purpose: fix").querySelector("svg")).toHaveAttribute("aria-hidden");
     const card = document.getElementById("octo-branch-provenance")!;
     expect(card).toHaveTextContent("Mission");
-    expect(card.querySelector("dt")).toHaveTextContent("Intent");
+    expect(card.querySelector("dt")).toHaveTextContent("Purpose");
     expect(card.querySelector("dd")).toHaveTextContent("fix");
   });
 
   it("names a probe mission a spike, on its glyph and in the mission card", () => {
     render(<ContextHeader workspaceName="X" branch="spike/x" gitStatus={null} missionIntent="probe" missionId="m1" />);
-    expect(screen.getByRole("img", { name: "Mission intent: spike" })).toHaveAttribute("title", "Mission intent: spike");
+    expect(screen.getByRole("img", { name: "Mission purpose: spike" })).toHaveAttribute("title", "Mission purpose: spike");
     const card = document.getElementById("octo-branch-provenance")!;
     expect(card.querySelector("dd")).toHaveTextContent("spike");
   });

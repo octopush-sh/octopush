@@ -4,7 +4,7 @@ kind: feature
 area: app
 steps:
   - target: mission-intent-test
-    caption: Test a ticket works in a throwaway workspace. From a backlog ticket, it starts from the ticket's branch, with a brief in Talk.
+    caption: Test a ticket works on a branch of its own. From a backlog ticket, it starts from the ticket's branch, with a brief in Talk.
 ---
 Choose **Test a ticket** in the new-mission wizard, or **Test this ticket** in a backlog ticket's menu. Talk's
 agents build and run the ticket's branch locally, and Octopush refuses the git pushes, pull requests and publishes

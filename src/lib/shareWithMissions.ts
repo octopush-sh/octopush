@@ -1,4 +1,4 @@
-// "Share with new missions" (#961): the step-3 list of what a fresh worktree
+// "Share with new missions" (#961): the Setup row's list of what a fresh worktree
 // borrows from the main checkout, and how its outcome is reported.
 // Backend: src-tauri/src/worktree_share.rs.
 

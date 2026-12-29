@@ -336,9 +336,9 @@ export function ContextHeader({
       {IntentIcon && (
         <span
           role="img"
-          aria-label={`Mission intent: ${intentLabel(missionIntent!)}`}
+          aria-label={`Mission purpose: ${intentLabel(missionIntent!)}`}
           className="octo-pop-in flex h-7 w-5 flex-none items-center justify-center text-octo-mute"
-          title={`Mission intent: ${intentLabel(missionIntent!)}`}
+          title={`Mission purpose: ${intentLabel(missionIntent!)}`}
         >
           <IntentIcon size={14} aria-hidden />
         </span>
@@ -421,7 +421,7 @@ export function ContextHeader({
           <span className="octo-label mb-2.5 block leading-none">{cardLabel}</span>
           <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1.5">
             {missionIntent && (
-              <Row label="Intent">
+              <Row label="Purpose">
                 <span>{intentLabel(missionIntent)}</span>
               </Row>
             )}
