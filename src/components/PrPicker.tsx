@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { GitPullRequest } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import { MenuSurface } from "./MenuSurface";
+import { factTriggerClass } from "./genesis/Fact";
 import { ipc } from "../lib/ipc";
 import type { PrInfo } from "../lib/types";
 
@@ -13,10 +14,10 @@ interface Props {
 }
 
 /**
- * The New mission sheet's "Start from a pull request" link (Atelier,
- * refined, #1352: under the Task field, sans with the GitPullRequest icon). It
- * opens the house menu (MenuSurface chrome) listing the repo's open pull
- * requests via the GitHub CLI.
+ * The New mission sheet's other base (Atelier, refined, #1352): "a pull
+ * request", after the branch on its From row ("From main, or a pull
+ * request", #2155), with the chevron of what opens a list. It opens the house menu (MenuSurface chrome) listing
+ * the repo's open pull requests via the GitHub CLI.
  *
  * The list is fetched lazily on open. A missing or unauthenticated `gh`
  * degrades to a quiet "GitHub CLI not available" line — starting from a
@@ -51,10 +52,10 @@ export function PrPicker({ projectPath, onPick }: Props) {
         aria-label="Start from a pull request"
         title="Start from a pull request"
         onClick={open}
-        className="group/pr inline-flex items-center gap-1.5 rounded-control text-[12px] text-octo-sage transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory focus-visible:outline-[1.5px] focus-visible:outline-offset-2 focus-visible:outline-octo-brass"
+        className={`${factTriggerClass(menuAt !== null)} shrink-0 text-[12.5px] leading-[1.3] text-octo-sage hover:text-octo-ivory`}
       >
-        <GitPullRequest size={13} aria-hidden className="shrink-0 text-octo-mute transition-colors duration-[var(--dur-quick)] group-hover/pr:text-octo-brass" />
-        Start from a pull request
+        a pull request
+        <ChevronDown size={11} aria-hidden className="-ml-0.5 shrink-0 text-octo-mute" />
       </button>
       {menuAt && (
         <MenuSurface

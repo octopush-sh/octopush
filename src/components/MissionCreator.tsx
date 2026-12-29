@@ -1,15 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
+  AlertTriangle,
+  ChevronDown,
   ChevronLeft,
   ClipboardCheck,
   Copy,
   Eye,
   FlaskConical,
-  FolderGit2,
   Gauge,
-  GitPullRequest,
   Hammer,
-  Shield,
+  Pencil,
   Ticket,
   Wrench,
   X,
@@ -20,11 +20,13 @@ import { PrPicker } from "./PrPicker";
 import { ModalShell } from "./ModalShell";
 import { Button, FOCUS_RING, IconAction } from "./controls/Button";
 import { Chip } from "./controls/Chip";
-import { OptionList, type OptionItem } from "./controls/OptionList";
-import { Fact } from "./genesis/Fact";
-import { Switch } from "./settings/shared";
+import type { OptionItem } from "./controls/OptionList";
+import { Selector } from "./controls/Selector";
+import { Switch } from "./controls/Switch";
+import { factTriggerClass } from "./genesis/Fact";
 import type { PrInfo, ShareSpec } from "../lib/types";
 import { FadeSwap } from "./primitives/FadeSwap";
+import { Reveal } from "./primitives/Reveal";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { moveMissionToGroup } from "../lib/groupActions";
 import { useMissionsStore } from "../stores/missionsStore";
@@ -37,6 +39,8 @@ import { copyToClipboard } from "../lib/clipboard";
 import { pushToast } from "./Toasts";
 import { SETUP_FIELD_ROWS, conductorSourceLine, wantsConductorPrefill } from "../lib/conductorSetup";
 import { type ShareRow, sameSpec, setupInstallWarning, shareRows, specFromRows } from "../lib/shareWithMissions";
+import { prefersReducedMotion } from "../lib/motion";
+import { scriptSummary } from "../lib/setupSummary";
 import { ticketBranch } from "../lib/ticketBranch";
 import { testBrief } from "../lib/testBrief";
 import { useChatStore } from "../stores/chatStore";
@@ -59,23 +63,18 @@ interface Props {
   /** A mission group of this project the new mission joins (the creator was
    *  opened from that group's "+" in the rail). */
   groupId?: string | null;
-  /** The intent the creator opens on (the backlog's "Test this ticket"). */
+  /** The purpose, when whoever opens the creator has already chosen it (the
+   *  backlog's "Test this ticket"): it opens on the second step. */
   initialIntent?: Intent;
 }
 
-type Step = 1 | 2 | 3;
+type Step = 1 | 2;
 /** What the mission is for: a preset, never a permission (#2155). It picks
  *  the crew the launcher starts on, a ticket's test brief and branch, and
  *  whether Talk is offered a report at the end. `probe` shows as Spike. */
 export type Intent = "build" | "fix" | "review" | "probe" | "perf" | "test";
-/** Intents that end in a report. Each has a branch and a folder of its own, as
- *  the preview under Branch says, so there is no Git fact to choose. */
-const REPORT_INTENTS: Intent[] = ["review", "probe", "perf", "test"];
 /** Card order for keyboard navigation. */
 const INTENT_ORDER: Intent[] = ["build", "fix", "review", "probe", "perf", "test"];
-/** The manual git-isolation choices. `pr` is derived (picking a PR), never a
- *  Listbox option — one state, two entry points. */
-type GitIsolation = "worktree" | "ephemeral";
 
 /** The execution-isolation choices offered in the wizard. `container`/`cloud`
  *  arrive with later movements — zero dead options until they're real. */
@@ -120,20 +119,7 @@ const INTENT_META: Record<Intent, { icon: LucideIcon; title: string; desc: strin
   test: { icon: ClipboardCheck, title: "Test a ticket", desc: "Build it, run it, report what you found." },
 };
 
-/** The step index in the sheet's header (spec §3.6). */
-const STEPS: { step: Step; label: string }[] = [
-  { step: 1, label: "Intent" },
-  { step: 2, label: "Task & branch" },
-  { step: 3, label: "Setup" },
-];
-
-/** Git: the manual isolation of a writing mission (spec §4.6, a fact). */
-const GIT_OPTIONS: OptionItem<GitIsolation>[] = [
-  { value: "worktree", label: "Own worktree", help: "A branch and a folder of its own. The default." },
-  { value: "ephemeral", label: "Ephemeral", help: "A throwaway worktree, archived when the mission is done." },
-];
-
-/** Runs in: the execution isolation (spec §4.6, a fact). */
+/** Runs in: the execution isolation. */
 const EXEC_OPTIONS: OptionItem<ExecIsolation>[] = [
   { value: "sandbox", label: "a sandbox", help: "Confines the agent's file writes to this workspace. Reads and network stay open. Free." },
   { value: "none", label: "this Mac", help: "The agent runs with your normal permissions. The default." },
@@ -144,10 +130,10 @@ const FIELD =
   "h-[34px] w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-[13px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass";
 
 export function MissionCreator({ projectId, projectPath, onCreated, onCancel, initialTask, linkIssueKeyOnCreate, projectJiraKey, groupId, initialIntent }: Props) {
-  const [step, setStep] = useState<Step>(1);
+  const [step, setStep] = useState<Step>(initialIntent ? 2 : 1);
   const [intent, setIntent] = useState<Intent>(initialIntent ?? "build");
   const [task, setTask] = useState(initialTask ?? "");
-  // Step 3 prefills with the project's last-used setup script (saved back on
+  // Setup starts from the project's last-used script (saved back on
   // successful create — a remembered template, not a live binding).
   const [setupScript, setSetupScript] = useState(
     () => useCompanionPrefs.getState().setupScriptByProject[projectId] ?? "",
@@ -158,6 +144,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   const [conductorScript, setConductorScript] = useState<string | null>(null);
   /** Set once the user types in the field: a late prefill never overwrites it. */
   const setupEditedRef = useRef(false);
+  /** The Setup row, opened in place to edit what it shows. */
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [inScript, setInScript] = useState(false);
   /** "Share with new missions": the main checkout's dependency folders and
    *  env files, checked where the project shares them (opt-in). */
   const [shareList, setShareList] = useState<ShareRow[]>([]);
@@ -166,18 +155,31 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   const [error, setError] = useState<string | null>(null);
   const [branches, setBranches] = useState<string[]>([]);
   const [remoteBranches, setRemoteBranches] = useState<string[]>([]);
-  const [base, setBase] = useState<string | null>(null);
+  /** The base the person chose. null = the one the mission starts from by
+   *  itself (`base`, below). */
+  const [pickedBase, setPickedBase] = useState<string | null>(null);
   /** Explicit branch name typed by the user. null = follow the task slug. */
   const [branchOverride, setBranchOverride] = useState<string | null>(null);
-  /** The pull request this mission starts from, if any (drives the chip). */
+  /** The pull request this mission starts from, if any: its head is the base. */
   const [fromPr, setFromPr] = useState<PrInfo | null>(null);
+  /** The pull request whose head is being fetched. */
+  const [fetchingPr, setFetchingPr] = useState<PrInfo | null>(null);
   const [prError, setPrError] = useState<string | null>(null);
-  /** Manual git-isolation choice (overridden to `pr` when a PR is picked). */
-  const [gitIsolation, setGitIsolation] = useState<GitIsolation>("worktree");
   /** Execution isolation — free security: sandbox confines the agent's writes. */
   const [execIsolation, setExecIsolation] = useState<ExecIsolation>("none");
-  /** Base in effect before a PR retargeted it — restored when the chip clears. */
-  const prevBaseRef = useRef<string | null>(null);
+
+  /** What the sheet still has to read before a mission can begin on what it
+   *  shows: the branches (the base) and the repo's own setup script. */
+  const [branchesRead, setBranchesRead] = useState(false);
+  const [setupRead, setSetupRead] = useState(
+    () => !wantsConductorPrefill(useCompanionPrefs.getState().setupScriptByProject[projectId]),
+  );
+  const ready = branchesRead && setupRead && fetchingPr === null;
+  /** Begin was pressed before all of it was read: it begins once it is. */
+  const [waiting, setWaiting] = useState(false);
+  /** Something the person hasn't seen came in meanwhile (a setup script, a
+   *  pull request that couldn't be fetched): the mission waits for them. */
+  const heldRef = useRef(false);
 
   const create = useWorkspaceStore((s) => s.create);
 
@@ -193,8 +195,15 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
         if (cancelled || !script?.trim() || setupEditedRef.current) return;
         setSetupScript(script);
         setConductorScript(script);
+        // It came with the repo, and the person may never have read it: it is
+        // shown, not summed up, before it can run.
+        setSetupOpen(true);
+        heldRef.current = true;
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setSetupRead(true);
+      });
     return () => {
       cancelled = true;
     };
@@ -219,26 +228,20 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
 
   async function handlePickPr(pr: PrInfo) {
     setPrError(null);
+    setFetchingPr(pr);
     try {
       await ipc.ensurePrBranch(projectPath, pr.number, pr.headRefName);
     } catch (e) {
       setPrError(String(e));
+      heldRef.current = true;
       return;
+    } finally {
+      setFetchingPr(null);
     }
-    // Remember the base only on the first pick — switching between PRs
-    // should still restore the original (default) base on clear.
-    if (fromPr === null) prevBaseRef.current = base;
-    setBase(pr.headRefName);
     // The head ref now exists locally — offer it in the picker too.
     setBranches((cur) => (cur.includes(pr.headRefName) ? cur : [...cur, pr.headRefName]));
     setTask((cur) => (cur.trim() ? cur : pr.title));
     setFromPr(pr);
-  }
-
-  function clearPr() {
-    setFromPr(null);
-    setPrError(null);
-    setBase(prevBaseRef.current ?? branches[0] ?? null);
   }
 
   // Load local branches for the base picker. The repo default comes first.
@@ -250,33 +253,32 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
       .then((b) => {
         setBranches(b.local);
         setRemoteBranches(b.remote);
-        setBase((cur) => cur ?? b.local[0] ?? null);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setBranchesRead(true));
   }, [projectPath]);
 
-  // Testing a ticket starts from the ticket's own branch when one exists (a
-  // new branch is cut from it, so it never moves); otherwise the default.
+  // Where the new branch starts: a pull request's head, else what the person
+  // chose, else the ticket's own branch when testing it (a new branch is cut
+  // from it, so it never moves), else the repo default.
   const testBase = intent === "test" && linkIssueKeyOnCreate ? ticketBranch(branches, remoteBranches, linkIssueKeyOnCreate) : null;
-  useEffect(() => {
-    // Only when the ticket's branch resolves, never over a PR's head.
-    if (testBase && !fromPr) setBase(testBase);
-  }, [testBase]);
+  const base = fromPr?.headRefName ?? pickedBase ?? testBase ?? branches[0] ?? null;
 
-  // Step-1 (Intent) keyboard: 1–6 choose-and-advance, the arrows move the
-  // choice (and the focus, when it is on a card: the cards are one radiogroup
-  // with one tab stop), Enter continues with the current choice. Only active
-  // on step 1 so it never competes with the task input's own Enter on step 2.
+  // Step 1's keyboard: 1–6 choose and go on, the arrows move the choice (and
+  // the focus, when it is on a card: the cards are one radiogroup with one
+  // tab stop), Return goes on with the current one. A key held down goes on
+  // once, and never types into the field the next step focuses.
   const cardRefs = useRef<Partial<Record<Intent, HTMLButtonElement | null>>>({});
   useEffect(() => {
     if (step !== 1) return;
     function onKey(e: KeyboardEvent) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const onCard = Object.values(cardRefs.current).some((el) => el && el === document.activeElement);
       const idx = INTENT_ORDER.indexOf(intent);
       let next: Intent | null = null;
       if (/^[1-6]$/.test(e.key)) {
-        const picked = INTENT_ORDER[parseInt(e.key, 10) - 1];
-        if (picked) { setIntent(picked); setStep(2); }
+        e.preventDefault();
+        if (!e.repeat) chooseIntent(INTENT_ORDER[parseInt(e.key, 10) - 1]);
       } else if (e.key === "ArrowLeft") {
         next = INTENT_ORDER[Math.max(0, idx - 1)];
       } else if (e.key === "ArrowRight") {
@@ -286,12 +288,14 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
       } else if (e.key === "ArrowDown") {
         next = INTENT_ORDER[Math.min(INTENT_ORDER.length - 1, idx + 2)];
       } else if (e.key === "Enter") {
-        setStep(2);
+        // Return on Close or on a step is that button's own.
+        if (!onCard && e.target instanceof Element && e.target.closest("button")) return;
+        e.preventDefault();
+        if (!e.repeat) setStep(2);
       }
       if (next) {
         e.preventDefault();
         setIntent(next);
-        const onCard = Object.values(cardRefs.current).some((el) => el && el === document.activeElement);
         if (onCard) cardRefs.current[next]?.focus();
       }
     }
@@ -308,7 +312,10 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     intent === "test" && linkIssueKeyOnCreate
       ? `test/${linkIssueKeyOnCreate}`
       : branchFromTask(task, linkIssueKeyOnCreate, projectJiraKey) || "new-mission";
-  const branch = branchOverride ?? uniqueBranch(suggested, (b) => branches.includes(b));
+  // What the field shows, and the name it stands for: Return begins from the
+  // field itself, before a blur has trimmed or cleared it.
+  const branchField = branchOverride ?? uniqueBranch(suggested, (b) => branches.includes(b));
+  const branch = branchField.trim() || uniqueBranch(suggested, (b) => branches.includes(b));
   const workspaceName = branch;
   const taskValid = task.trim().length > 0;
   const branchCollides = branches.includes(branch);
@@ -318,12 +325,19 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     setStep(2);
   }
 
-  // One create at a time: `creating` is state, so a second ⌘↵ or click that
-  // lands before the re-render would still read it false. The ref is set
+  // One create at a time: `creating` is state, so a second Return or click
+  // that lands before the re-render would still read it false. The ref is set
   // the moment a create starts.
   const creatingRef = useRef(false);
   async function handleCreate() {
     if (!taskValid || creatingRef.current) return;
+    heldRef.current = false;
+    // One click begins it, so it can come before the branches are read: the
+    // mission would start from the wrong one. It begins once they are.
+    if (!ready) {
+      setWaiting(true);
+      return;
+    }
     creatingRef.current = true;
     try {
       await createMission();
@@ -335,10 +349,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   async function createMission() {
     setCreating(true);
     setError(null);
-    // Picking a PR overrides the manual isolation choice — one effective value.
-    // A mission that ends in a report works on a branch of its own, from a PR
-    // too (its head is the base), so the PR's branch never moves.
-    const gitIso: string = REPORT_INTENTS.includes(intent) ? "ephemeral" : fromPr ? "pr" : gitIsolation;
+    // Whatever it is for, a mission works on a branch and in a folder of its
+    // own; from a PR too (its head is the base), so the PR's branch never moves.
+    const gitIso = fromPr ? "pr" : "worktree";
     // The share list is a project setting the backend applies while it makes
     // the worktree, so it is saved first; a failed save stops here.
     const shareSpec = specFromRows(shareList);
@@ -383,7 +396,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     useMissionsStore.getState().load(projectId).catch(() => {});
     // Remember the script (possibly empty) as this project's template — here
     // for the prefill, and in the backend for a Routine's fresh worktrees.
-    // Step 3 says so; a change is confirmed, and a failed write is reported.
+    // The Setup row says so; a change is confirmed, and a failed write is reported.
     const previousTemplate = useCompanionPrefs.getState().setupScriptByProject[projectId] ?? "";
     useCompanionPrefs.getState().setSetupScriptForProject(projectId, setupScript);
     ipc
@@ -435,15 +448,24 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     onCreated();
   }
 
-  // ⌘↵ begins the mission from step 3 (spec §4.6), the setup field included.
   const createRef = useRef(handleCreate);
   createRef.current = handleCreate;
   useEffect(() => {
-    if (step !== 3) return;
+    if (!waiting || !ready) return;
+    setWaiting(false);
+    if (!heldRef.current) void createRef.current();
+  }, [waiting, ready]);
+
+  // Return begins the mission from the Task and Branch fields, or with no
+  // control focused; ⌘↵ from anywhere on the step, the setup script included.
+  // A key held down (from the step before, or the menu that opened the sheet)
+  // never begins it, nor does the Return that ends an input method's word.
+  useEffect(() => {
+    if (step !== 2) return;
     function onKey(e: KeyboardEvent) {
-      if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.defaultPrevented) return;
+      if (e.key !== "Enter" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (!e.metaKey && !e.ctrlKey && (e.altKey || e.shiftKey || !returnBegins(e.target))) return;
       e.preventDefault();
-      // A held key repeats; a create already under way takes no second one.
       if (e.repeat || creatingRef.current) return;
       void createRef.current();
     }
@@ -453,9 +475,12 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
 
   // Changing step swaps the body (FadeSwap) and the footer's buttons: the
   // focused control goes away with them. Hold the focus on the sheet until
-  // the step's first field takes it on mount (the chosen intent card, the
-  // Task field, the setup script), so Tab never leaves the sheet.
+  // the step's first field takes it on mount (the chosen card, the Task
+  // field), so Tab never leaves the sheet.
   const sheetRef = useRef<HTMLDivElement>(null);
+  /** The field the sheet opens on. A dialog that opened it (the project
+   *  picker, the existing-workspace alert) hands its focus back as it goes. */
+  const firstFieldRef = useRef<HTMLElement | null>(null);
   const firstStep = useRef(true);
   useEffect(() => {
     if (firstStep.current) {
@@ -467,27 +492,11 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     if (sheet && (!at || at === document.body || !sheet.contains(at))) sheet.focus({ preventScroll: true });
   }, [step]);
 
-  // One fact's popover open at a time.
-  const [openFact, setOpenFact] = useState<"git" | "exec" | null>(null);
-  const closeFact = useCallback(() => setOpenFact(null), []);
-  useEffect(() => setOpenFact(null), [step]);
-
   const projectName =
     useProjectStore((s) => s.recent.find((p) => p.id === projectId)?.name) ??
     (projectPath.replace(/\/+$/, "").split("/").pop() || projectPath);
 
-  // A linked dependency folder is the main checkout's own folder: say so
-  // when the setup script would install into it or clean it. A sandboxed
-  // mission gets no links, so there is nothing to warn about.
-  const shareInstallWarning =
-    execIsolation === "sandbox"
-      ? null
-      : setupInstallWarning(
-          setupScript,
-          shareList.filter((r) => r.kind === "link" && r.checked).map((r) => r.name),
-        );
-
-  const reports = REPORT_INTENTS.includes(intent);
+  const beginning = creating || waiting;
   const cancel = () => {
     if (!creating) onCancel();
   };
@@ -496,7 +505,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     // The wizard sheet (Atelier, refined, #1352, spec §3.6): ModalShell over
     // the scrim, 620px. Like a macOS sheet it never closes on an outside
     // click; Escape and Close do, unless an inner menu took the Escape.
-    <ModalShell onClose={cancel} closeOnBackdrop={false} yieldEscape ariaLabel="A new mission" panelClassName="w-[620px] max-w-full">
+    <ModalShell onClose={cancel} closeOnBackdrop={false} yieldEscape initialFocus={firstFieldRef} ariaLabel="A new mission" panelClassName="w-[620px] max-w-full">
       <div
         ref={sheetRef}
         tabIndex={-1}
@@ -510,20 +519,17 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
             <span className="min-w-0 truncate">{projectName}</span>
           </Chip>
           <nav aria-label="Steps" className="flex min-w-0 items-center gap-2.5">
-            {STEPS.map(({ step: n, label }) => (
-              <StepIndex
-                key={n}
-                n={n}
-                label={label}
-                current={step === n}
-                done={step > n}
-                onClick={() => {
-                  if (n === 3 && !taskValid) return;
-                  setStep(n);
-                }}
-                disabledReason={n === 3 && !taskValid && step !== 3 ? "Name the task first" : null}
-              />
-            ))}
+            {/* Once chosen, the purpose is what step 1 says: a mission begun
+                from a ticket's "Test this ticket" opens past it. */}
+            <StepIndex
+              n={1}
+              label={step === 1 ? "Purpose" : INTENT_META[intent].title}
+              name={step === 1 ? "Purpose" : `Purpose: ${INTENT_META[intent].title}`}
+              current={step === 1}
+              tour={step === 2 ? tourId("mission-purpose") : undefined}
+              onClick={() => setStep(1)}
+            />
+            <StepIndex n={2} label="Task & branch" name="Task & branch" current={step === 2} onClick={() => setStep(2)} />
           </nav>
           <span className="flex-1" />
           <IconAction icon={X} label="Close · Esc" onClick={cancel} disabledReason={creating ? "Beginning the mission…" : null} />
@@ -534,13 +540,14 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
           <FadeSwap swapKey={String(step)}>
             {step === 1 ? (
               <>
-                <Headline title="What is this mission about?" sub="It picks how the mission starts, never what its agents may do." />
-                <div role="radiogroup" aria-label="Intent" className="grid grid-cols-2 gap-2">
+                <Headline title="What is this mission about?" sub="It picks the brief, the crew and the branch you start with. You can change all three." />
+                <div role="radiogroup" aria-label="Purpose" className="grid grid-cols-2 gap-2">
                   {INTENT_ORDER.map((key, i) => (
                     <IntentCard
                       key={key}
                       ref={(el) => {
                         cardRefs.current[key] = el;
+                        if (el && intent === key) firstFieldRef.current = el;
                       }}
                       tour={key === "test" ? tourId("mission-intent-test") : undefined}
                       index={i}
@@ -553,216 +560,136 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                   ))}
                 </div>
               </>
-            ) : step === 2 ? (
-              <>
-                <Headline title="Name the task and its branch" sub="Octopush gives this mission its own Git worktree." />
-                <label className="block">
-                  <FieldLabel>Task</FieldLabel>
-                  <input
-                    autoFocus
-                    value={task}
-                    onChange={(e) => setTask(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && taskValid) setStep(3);
-                    }}
-                    placeholder="What should this mission accomplish?"
-                    className={FIELD}
-                  />
-                </label>
-                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-                  {linkIssueKeyOnCreate && (
-                    <Chip icon={Ticket} title={`The mission links ${linkIssueKeyOnCreate} when it is made`}>
-                      {linkIssueKeyOnCreate}
-                    </Chip>
-                  )}
-                  <PrPicker projectPath={projectPath} onPick={handlePickPr} />
-                  {fromPr && (
-                    <span className="octo-rise-in inline-flex items-center gap-1 rounded-control bg-octo-panel-2 py-[2px] pl-[7px] pr-0.5 font-mono text-[11px] text-octo-sage">
-                      from PR #{fromPr.number}
-                      <button
-                        type="button"
-                        title="Clear pull request base"
-                        aria-label="Clear pull request base"
-                        onClick={clearPr}
-                        className={`inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
-                      >
-                        <X size={11} aria-hidden />
-                      </button>
-                    </span>
-                  )}
-                </div>
-                {prError && (
-                  <p role="alert" className="octo-rise-in m-0 mt-1.5 text-[12px] text-octo-rouge">
-                    Could not fetch the pull request branch: {prError}
-                  </p>
-                )}
-
-                <label className="mt-4 block">
-                  <FieldLabel>Branch</FieldLabel>
-                  <input
-                    value={branch}
-                    onChange={(e) => setBranchOverride(e.target.value)}
-                    onBlur={() => {
-                      if (branchOverride === null) return;
-                      // An explicit branch is used verbatim (just trimmed) — mixed
-                      // case and slashes like JIRA-123 or feat/Foo are valid git
-                      // branches. Only the auto-suggested name (from the task) is
-                      // slugified. Matches octopush-mcp's verbatim behaviour.
-                      setBranchOverride(branchOverride.trim() || null);
-                    }}
-                    maxLength={Math.max(BRANCH_NAME_MAX, branchOverride === null ? branch.length : 0)}
-                    title="Branch name — edit to set an exact name (e.g. feat/Foo)"
-                    aria-label="Branch name"
-                    spellCheck={false}
-                    className={`${FIELD} font-mono text-[12px]`}
-                  />
-                </label>
-                <p className="m-0 mt-1.5 truncate font-mono text-[11px] text-octo-mute" data-testid="mission-branch-preview" title={worktreeDisplayPath(projectPath, branch)}>
-                  from {base ?? "the default branch"} · {worktreeDisplayPath(projectPath, branch)}
-                </p>
-                {branchCollides && (
-                  <p className="octo-rise-in m-0 mt-1.5 text-[12px] text-octo-rouge">
-                    Branch exists — the workspace will reuse it
-                  </p>
-                )}
-
-                {/* The facts that replace the Isolation disclosure: readable at
-                    rest, changed in a popover. */}
-                <div className="-ml-2 mt-4 flex flex-wrap items-start gap-1" data-testid="mission-facts">
-                  <BaseBranchPicker
-                    variant="fact"
-                    branches={branches}
-                    remoteBranches={remoteBranches}
-                    value={base}
-                    onSelect={setBase}
-                  />
-                  {reports ? null : fromPr ? (
-                    <Fact
-                      icon={GitPullRequest}
-                      label="Git"
-                      value={`PR #${fromPr.number} head`}
-                      title={`Starting from PR #${fromPr.number}: this mission uses the pull request's head as its checkout`}
-                      popLabel="Git"
-                      open={false}
-                      onToggle={() => {}}
-                      onClose={() => {}}
-                    />
-                  ) : (
-                    <SheetSelector
-                      icon={FolderGit2}
-                      label="Git"
-                      listLabel="Git isolation"
-                      value={gitIsolation}
-                      options={GIT_OPTIONS}
-                      title="Git: the worktree this mission works in"
-                      open={openFact === "git"}
-                      onToggle={() => setOpenFact((f) => (f === "git" ? null : "git"))}
-                      onClose={closeFact}
-                      onChoose={setGitIsolation}
-                    />
-                  )}
-                  <SheetSelector
-                    icon={Shield}
-                    label="Runs in"
-                    listLabel="Execution isolation"
-                    value={execIsolation}
-                    options={EXEC_OPTIONS}
-                    title="Runs in: where the agent's commands run"
-                    open={openFact === "exec"}
-                    onToggle={() => setOpenFact((f) => (f === "exec" ? null : "exec"))}
-                    onClose={closeFact}
-                    onChoose={setExecIsolation}
-                  />
-                </div>
-              </>
             ) : (
               <>
-                <Headline title="Set it up" sub="Runs once in the new worktree. Remembered for this project." />
-                <label className="block">
-                  <FieldLabel>
-                    Setup script <span className="font-normal text-octo-mute">(optional)</span>
-                  </FieldLabel>
-                  <textarea
-                    autoFocus
-                    data-tour="mission-setup-script"
-                    value={setupScript}
-                    onChange={(e) => {
-                      setupEditedRef.current = true;
-                      setSetupScript(e.target.value);
-                    }}
-                    placeholder="npm install"
-                    rows={SETUP_FIELD_ROWS}
-                    className="block w-full resize-y rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-2 font-mono text-[12px] leading-[1.6] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass"
-                  />
-                </label>
+                <Headline
+                  title="Name the task"
+                  sub={`${branchCollides ? "" : "It gets its own branch and folder. "}The rest is filled in.`}
+                />
+                <input
+                  autoFocus
+                  ref={(el) => {
+                    if (el) firstFieldRef.current = el;
+                  }}
+                  data-return-begins
+                  aria-label="Task"
+                  value={task}
+                  onChange={(e) => setTask(e.target.value)}
+                  placeholder="What should this mission accomplish?"
+                  className={FIELD}
+                />
 
-                {conductorScript !== null && setupScript === conductorScript && (
-                  <p data-tour="mission-setup-conductor" className="octo-rise-in m-0 mt-1.5 text-[12px] text-octo-mute">
-                    {conductorSourceLine(setupScript)}
-                  </p>
-                )}
-
-                <p className="m-0 mt-1.5 text-[12px] leading-[1.5] text-octo-mute">
-                  {branchCollides ? (
-                    // The branch already exists — creation may reuse (or adopt) an
-                    // existing workspace or checkout, and those never re-run setup.
-                    <>Reuses the existing <span className="font-mono text-[11.5px] text-octo-sage">{branch}</span> branch. The setup script runs only if this makes a new worktree, never in a workspace it reuses.</>
-                  ) : (
-                    <>Runs in a setup terminal inside the new worktree at <span className="font-mono text-[11.5px] text-octo-sage">{worktreeDisplayPath(projectPath, branch)}</span>. The mission opens either way; leave it empty to skip.</>
+                {/* What the mission starts with, filled in: readable at rest,
+                    each changed where it stands. */}
+                <div className="mt-3 divide-y divide-octo-hairline-soft" data-testid="mission-rows">
+                  {linkIssueKeyOnCreate && (
+                    <Row label="Ticket">
+                      <span className="flex min-w-0 items-center gap-2 pl-[9px] text-[12.5px] text-octo-sage">
+                        <Chip icon={Ticket} title={`The mission links ${linkIssueKeyOnCreate} when it is made`}>
+                          {linkIssueKeyOnCreate}
+                        </Chip>
+                        {intent === "test" && <span className="min-w-0 truncate">Its brief waits in Talk until you send it.</span>}
+                      </span>
+                    </Row>
                   )}
-                </p>
-                <p data-tour="mission-setup-template" className="m-0 mt-1 text-[12px] leading-[1.5] text-octo-mute">
-                  Saved as this project&apos;s setup script: new missions start from it, and a Routine&apos;s fresh workspace runs it before its crew.
-                </p>
-
-                {shareList.length > 0 && (
-                  <div data-tour="mission-share" className="octo-rise-in mt-5">
-                    <p className="octo-label m-0 mb-2">Share with new missions</p>
-                    <ul className="m-0 list-none overflow-hidden rounded-card border border-octo-hairline-soft p-0">
-                      {shareList.map((row, i) => {
-                        const verb = row.kind === "link" ? "Link" : "Copy";
-                        return (
-                          <li
-                            key={`${row.kind}:${row.name}`}
-                            className={`flex items-center gap-3 px-3.5 py-2.5 ${i > 0 ? "border-t border-octo-hairline-soft" : ""}`}
-                          >
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate font-mono text-[12px] text-octo-ivory">{row.name}</span>
-                              <span className="block text-[12px] text-octo-sage">
-                                {row.kind === "link"
-                                  ? "Linked: the main checkout's own folder."
-                                  : "Copied into the worktree, readable by the mission's agents."}
-                              </span>
-                            </span>
-                            <Switch
-                              checked={row.checked}
-                              ariaLabel={`${verb} ${row.name} into new missions`}
-                              title={`${verb} ${row.name} into new missions`}
-                              onChange={(on) =>
-                                setShareList((cur) =>
-                                  cur.map((r) => (r.kind === row.kind && r.name === row.name ? { ...r, checked: on } : r)),
-                                )
-                              }
-                            />
-                          </li>
-                        );
-                      })}
-                    </ul>
-                    <p className="m-0 mt-2 text-[12px] leading-[1.5] text-octo-mute">
-                      Applied to a new worktree before its setup script, and saved for this project. A linked folder is the main checkout&apos;s own folder, not a copy: an install or a clean run inside a mission changes it for the main checkout and for every other mission. A copied env file is a plain file in the mission&apos;s worktree, so agents in the mission can read it. Copies stay git-ignored, so they never stage. To keep a link out of commits, Octopush adds its name to this repo&apos;s local .git/info/exclude, where it stays. Routines and workspaces created over MCP don&apos;t share.
-                    </p>
-                    {shareInstallWarning && (
-                      <p data-tour="mission-share-install" className="octo-rise-in m-0 mt-1.5 text-[12px] leading-[1.5] text-octo-warning">
-                        {shareInstallWarning}
-                      </p>
+                  <Row
+                    label="Branch"
+                    below={branchCollides && <p className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>Branch exists — the workspace will reuse it</p>}
+                  >
+                    <label className="group/branch flex min-w-0 cursor-text items-center">
+                      <input
+                        data-return-begins
+                        value={branchField}
+                        onChange={(e) => setBranchOverride(e.target.value)}
+                        onBlur={() => {
+                          if (branchOverride === null) return;
+                          // An explicit branch is used verbatim (just trimmed) — mixed
+                          // case and slashes like JIRA-123 or feat/Foo are valid git
+                          // branches. Only the auto-suggested name (from the task) is
+                          // slugified. Matches octopush-mcp's verbatim behaviour.
+                          setBranchOverride(branchOverride.trim() || null);
+                        }}
+                        maxLength={Math.max(BRANCH_NAME_MAX, branchOverride === null ? branchField.length : 0)}
+                        title={`Edit it to set an exact name (e.g. feat/Foo). A new worktree goes to ${worktreeDisplayPath(projectPath, branch)}`}
+                        aria-label="Branch name"
+                        spellCheck={false}
+                        // As wide as its name (mono), so the pencil sits beside it
+                        // as the other rows' chevrons do.
+                        style={{ width: `calc(${Math.max(branchField.length, 8) + 1}ch + 18px)` }}
+                        className={ROW_INPUT}
+                      />
+                      <Pencil size={12} aria-hidden className="shrink-0 text-octo-mute transition-colors duration-[var(--dur-quick)] group-hover/branch:text-octo-ivory" />
+                    </label>
+                  </Row>
+                  <Row
+                    label="From"
+                    below={
+                      prError && (
+                        <p role="alert" className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>
+                          Could not fetch the pull request branch: {prError}
+                        </p>
+                      )
+                    }
+                  >
+                    <BaseBranchPicker
+                      variant="fact"
+                      branches={branches}
+                      remoteBranches={remoteBranches}
+                      value={base}
+                      onSelect={(b) => {
+                        setPickedBase(b);
+                        setFromPr(null);
+                      }}
+                    />
+                    {fromPr ? (
+                      <span className="octo-rise-in inline-flex items-center gap-1 rounded-control bg-octo-panel-2 py-[2px] pl-[7px] pr-0.5 font-mono text-[11px] text-octo-sage">
+                        PR #{fromPr.number}
+                        <button
+                          type="button"
+                          title="Clear pull request base"
+                          aria-label="Clear pull request base"
+                          onClick={() => setFromPr(null)}
+                          className={`inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
+                        >
+                          <X size={11} aria-hidden />
+                        </button>
+                      </span>
+                    ) : fetchingPr ? (
+                      <span role="status" className="octo-fade-in text-[12.5px] text-octo-mute">
+                        Fetching PR #{fetchingPr.number}…
+                      </span>
+                    ) : (
+                      <span className="flex items-center text-[12.5px] leading-[1.3] text-octo-mute">
+                        or
+                        <PrPicker projectPath={projectPath} onPick={handlePickPr} />
+                      </span>
                     )}
-                    {execIsolation === "sandbox" && shareList.some((r) => r.checked) && (
-                      <p data-tour="mission-share-sandbox" className="octo-rise-in m-0 mt-1.5 text-[12px] leading-[1.5] text-octo-warning">
-                        A sandboxed mission gets neither the links nor the env files: nothing points its agents outside the worktree, and no env file is placed inside it. Turning the sandbox on later removes a mission&apos;s links and its unchanged env copies.
-                      </p>
-                    )}
-                  </div>
-                )}
+                  </Row>
+                  <Row label="Runs in">
+                    <Selector
+                      label="Runs in"
+                      value={execIsolation}
+                      options={EXEC_OPTIONS}
+                      title="Runs in: where the agent's commands run"
+                      onChoose={setExecIsolation}
+                    />
+                  </Row>
+                  <SetupRow
+                    open={setupOpen}
+                    onToggle={() => setSetupOpen((v) => !v)}
+                    script={setupScript}
+                    onScript={(v) => {
+                      setupEditedRef.current = true;
+                      setSetupScript(v);
+                    }}
+                    onEditing={setInScript}
+                    fromConductor={conductorScript !== null && setupScript === conductorScript}
+                    reusedBranch={branchCollides}
+                    share={shareList}
+                    onShare={setShareList}
+                    sandboxed={execIsolation === "sandbox"}
+                  />
+                </div>
               </>
             )}
           </FadeSwap>
@@ -779,40 +706,27 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
           </div>
         )}
 
-        {/* Footer on the ground: key hints, Back, then the one primary. */}
-        <footer className="flex shrink-0 items-center gap-2.5 border-t border-octo-hairline-soft bg-octo-onyx px-5 py-3">
+        {/* Footer on the ground: key hints, Back, then the one primary. A
+            card is its own way on, so step 1 has no button. */}
+        <footer className="flex min-h-[57px] shrink-0 items-center gap-2.5 border-t border-octo-hairline-soft bg-octo-onyx px-5 py-3">
           {step === 1 ? (
-            <>
-              <span className="font-mono text-[10.5px] text-octo-mute">1–6 to choose · Esc to cancel</span>
-              <span className="flex-1" />
-              <Button variant="ink" kbd="↵" onClick={() => setStep(2)}>
-                Continue
-              </Button>
-            </>
-          ) : step === 2 ? (
+            <span className="font-mono text-[10.5px] text-octo-mute">
+              1–6 or <kbd className="font-mono">↵</kbd> to choose · Esc to close
+            </span>
+          ) : (
             <>
               <Button variant="quiet" icon={ChevronLeft} onClick={() => setStep(1)}>
                 Back
               </Button>
               <span className="flex-1" />
-              {!taskValid && <span className="text-[12px] text-octo-mute">Name the task to go on.</span>}
-              <Button variant="ink" kbd="↵" onClick={() => setStep(3)} disabledReason={taskValid ? null : "Name the task first"}>
-                Continue
-              </Button>
-            </>
-          ) : (
-            <>
-              <Button variant="quiet" icon={ChevronLeft} onClick={() => setStep(2)}>
-                Back
-              </Button>
-              <span className="flex-1" />
+              {!taskValid && <span className="text-[12px] text-octo-mute">Name the task to begin.</span>}
               <Button
                 variant="ceremonial"
-                kbd="⌘↵"
+                kbd={inScript ? "⌘↵" : "↵"}
                 onClick={handleCreate}
-                disabledReason={creating ? "Beginning the mission…" : taskValid ? null : "Name the task first"}
+                disabledReason={beginning ? "Beginning the mission…" : taskValid ? null : "Name the task first"}
               >
-                {creating ? "Beginning…" : "Begin the mission"}
+                {beginning ? "Beginning…" : "Begin the mission"}
               </Button>
             </>
           )}
@@ -832,8 +746,205 @@ function Headline({ title, sub }: { title: string; sub: string }) {
   );
 }
 
-function FieldLabel({ children }: { children: React.ReactNode }) {
-  return <span className="mb-1.5 block text-[12.5px] font-medium text-octo-ivory">{children}</span>;
+/** A note under a row, on its value's edge. */
+const ROW_NOTE = "m-0 pb-2.5 pl-[73px] text-[12px] leading-[1.5]";
+
+/** A row's text field: its own text at rest, a field under the pointer and
+ *  while edited. */
+const ROW_INPUT =
+  "h-7 min-w-0 rounded-control border border-transparent bg-transparent px-2 font-mono text-[12px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] hover:border-octo-border-strong focus:border-octo-brass focus:bg-octo-onyx";
+
+/** One quiet row of what the mission starts with: its key in the label voice,
+ *  its value beside it, and what there is to say about it `below`. */
+function Row({ label, children, below }: { label: string; children: ReactNode; below?: ReactNode }) {
+  return (
+    <div>
+      <div className="flex min-h-[38px] items-center gap-2">
+        <span className="octo-label w-14 shrink-0">{label}</span>
+        {children}
+      </div>
+      {below}
+    </div>
+  );
+}
+
+/** Setup: what the project last used, on one line; opened in place, the
+ *  script and what the main checkout shares with new missions (#961). */
+function SetupRow({
+  open,
+  onToggle,
+  script,
+  onScript,
+  onEditing,
+  fromConductor,
+  reusedBranch,
+  share,
+  onShare,
+  sandboxed,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  script: string;
+  onScript: (script: string) => void;
+  /** The script takes or loses the focus: Return is a new line there. */
+  onEditing: (editing: boolean) => void;
+  /** The field holds exactly what the repo's Conductor file declares. */
+  fromConductor: boolean;
+  reusedBranch: boolean;
+  share: ShareRow[];
+  onShare: (update: (rows: ShareRow[]) => ShareRow[]) => void;
+  /** A sandboxed mission gets neither the links nor the env files. */
+  sandboxed: boolean;
+}) {
+  const id = useId();
+  const fieldRef = useRef<HTMLTextAreaElement>(null);
+  const regionRef = useRef<HTMLDivElement>(null);
+  const summary = scriptSummary(script);
+  const shared = share.filter((r) => r.checked);
+  const sharedNames = sandboxed ? [] : shared.map((r) => r.name);
+  // A linked dependency folder is the main checkout's own folder: say so when
+  // the script would install into it or clean it.
+  const installWarning = sandboxed
+    ? null
+    : setupInstallWarning(
+        script,
+        shared.filter((r) => r.kind === "link").map((r) => r.name),
+      );
+  const reveal = () => regionRef.current?.scrollIntoView?.({ block: "nearest" });
+  const says = summary ? `${summary.first}${summary.more ? ` +${summary.more} ${summary.more === 1 ? "line" : "lines"}` : ""}` : "None";
+  const shares = sharedNames.length ? `shares ${sharedNames.join(", ")}` : "";
+
+  return (
+    <Row
+      label="Setup"
+      below={
+        // What a tour points at is on screen: the fields are named only while
+        // the row is open.
+        <Reveal id={id} open={open} onGlideEnd={() => open && reveal()}>
+          <div ref={regionRef} className="pb-1 pl-[73px]">
+            {/* Over the field, so where the script came from, and how long
+                it is, is read however much of it fits. */}
+            {fromConductor && (
+              <p data-tour={open ? tourId("mission-setup-conductor") : undefined} className="octo-rise-in m-0 mb-1.5 text-[12px] leading-[1.5] text-octo-mute">
+                {conductorSourceLine(script)}
+              </p>
+            )}
+            <textarea
+              ref={fieldRef}
+              aria-label="Setup script"
+              value={script}
+              onChange={(e) => onScript(e.target.value)}
+              onFocus={() => onEditing(true)}
+              onBlur={() => onEditing(false)}
+              placeholder="npm install"
+              spellCheck={false}
+              rows={Math.min(SETUP_FIELD_ROWS, Math.max(3, script.split("\n").length))}
+              className="block w-full resize-y rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-2 font-mono text-[12px] leading-[1.6] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass"
+            />
+            <p className={SETUP_NOTE}>
+              {reusedBranch
+                ? "Runs only if this makes a new worktree, never in a workspace it reuses."
+                : "Runs once in the new worktree. Saved for this project and its Routines."}
+            </p>
+
+            {share.length > 0 && (
+              <div data-tour={open ? tourId("mission-share") : undefined} className="mt-4">
+                <p className="octo-label m-0 mb-1">Share with new missions</p>
+                <ul className="m-0 list-none divide-y divide-octo-hairline-soft p-0">
+                  {share.map((row) => {
+                    const verb = row.kind === "link" ? "Link" : "Copy";
+                    return (
+                      <li key={`${row.kind}:${row.name}`} className="flex items-center gap-3 py-2 pr-1">
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-mono text-[12px] text-octo-ivory">{row.name}</span>
+                          <span className="block text-[12px] leading-[1.45] text-octo-sage">
+                            {row.kind === "link"
+                              ? "The main checkout's own folder: an install here changes it everywhere."
+                              : "Copied in, where the mission's agents can read it."}
+                          </span>
+                        </span>
+                        <Switch
+                          checked={row.checked}
+                          ariaLabel={`${verb} ${row.name} into new missions`}
+                          title={`${verb} ${row.name} into new missions`}
+                          onChange={(on) =>
+                            onShare((cur) => cur.map((r) => (r.kind === row.kind && r.name === row.name ? { ...r, checked: on } : r)))
+                          }
+                        />
+                      </li>
+                    );
+                  })}
+                </ul>
+                <p className={SETUP_NOTE}>
+                  Links are kept out of commits in .git/info/exclude. Routines and MCP don&apos;t share.
+                </p>
+                {installWarning && (
+                  <p data-tour={open ? tourId("mission-share-install") : undefined} className={`octo-rise-in ${SETUP_WARNING}`}>
+                    {installWarning}
+                  </p>
+                )}
+                {sandboxed && shared.length > 0 && (
+                  <p data-tour={open ? tourId("mission-share-sandbox") : undefined} className={`octo-rise-in ${SETUP_WARNING}`}>
+                    A sandboxed mission gets neither the links nor the env files.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </Reveal>
+      }
+    >
+      <button
+        type="button"
+        data-tour="mission-setup-script"
+        aria-expanded={open}
+        aria-controls={id}
+        aria-label={`Setup: ${[says, shares].filter(Boolean).join(", ")}`}
+        title="Setup: a script that runs once in the new worktree, and what the main checkout shares with it"
+        onClick={() => {
+          onToggle();
+          if (open) return;
+          // Opened to be edited: the script takes the focus.
+          requestAnimationFrame(() => {
+            fieldRef.current?.focus({ preventScroll: true });
+            if (prefersReducedMotion()) reveal();
+          });
+        }}
+        className={`${factTriggerClass(open)} min-w-0`}
+      >
+        <span className={`min-w-0 truncate leading-[1.3] ${summary ? "font-mono text-[12px] text-octo-ivory" : "text-[12.5px] text-octo-ivory"}`}>
+          {summary ? summary.first : "None"}
+        </span>
+        {summary && summary.more > 0 && (
+          <span className="shrink-0 text-[12.5px] leading-[1.3] text-octo-mute">
+            +{summary.more} {summary.more === 1 ? "line" : "lines"}
+          </span>
+        )}
+        {shares && <span className="min-w-0 truncate text-[12.5px] leading-[1.3] text-octo-mute">· {shares}</span>}
+        <ChevronDown
+          size={11}
+          aria-hidden
+          className={`-ml-0.5 shrink-0 text-octo-mute transition-transform duration-[var(--dur-standard)] ease-[var(--ease-octo)] ${open ? "rotate-180" : ""}`}
+        />
+      </button>
+      {installWarning && !open && (
+        <span role="img" aria-label={installWarning} title={installWarning} className="octo-pop-in inline-flex shrink-0 text-octo-warning">
+          <AlertTriangle size={13} aria-hidden />
+        </span>
+      )}
+    </Row>
+  );
+}
+
+const SETUP_NOTE = "m-0 mt-1.5 text-[12px] leading-[1.5] text-octo-mute";
+const SETUP_WARNING = "m-0 mt-1.5 text-[12px] leading-[1.5] text-octo-warning";
+
+/** Whether Return, pressed on `target`, begins the mission: in the Task or
+ *  Branch field, or with no control focused. Any other control keeps it. */
+function returnBegins(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return true;
+  if (target.matches("input")) return target.hasAttribute("data-return-begins");
+  return !target.closest("button, a, textarea, select, [role='menu']");
 }
 
 /** A choice card (spec §3.7): a radio on the sheet's ground, its icon and
@@ -889,94 +1000,37 @@ const IntentCard = ({
 };
 
 /** One step in the sheet's header: its number in mono, its name in sans;
- *  ivory while current, sage once done, mute ahead. */
+ *  ivory while current, sage otherwise. */
 function StepIndex({
   n,
   label,
+  name,
   current,
-  done,
+  tour,
   onClick,
-  disabledReason,
 }: {
   n: Step;
   label: string;
+  /** What the tooltip and the accessible name call it. */
+  name: string;
   current: boolean;
-  done: boolean;
+  tour?: string;
   onClick: () => void;
-  disabledReason: string | null;
 }) {
   return (
     <button
       type="button"
-      onClick={disabledReason ? undefined : onClick}
+      onClick={onClick}
       aria-current={current ? "step" : undefined}
-      aria-disabled={disabledReason ? true : undefined}
-      title={disabledReason ?? `Step ${n}: ${label}`}
+      aria-label={`Step ${n}, ${name}`}
+      title={`Step ${n}, ${name}`}
+      data-tour={tour}
       className={`flex items-baseline gap-[5px] whitespace-nowrap rounded-control text-[12.5px] transition-colors duration-[var(--dur-quick)] ${FOCUS_RING} ${
-        current ? "font-medium text-octo-ivory" : done ? "text-octo-sage hover:text-octo-ivory" : "text-octo-mute"
-      } ${disabledReason ? "cursor-not-allowed" : ""}`}
+        current ? "font-medium text-octo-ivory" : "text-octo-sage hover:text-octo-ivory"
+      }`}
     >
       <span className="font-mono text-[11px]">{n}</span>
       {label}
     </button>
-  );
-}
-
-/** A keyed fact with a chevron whose popover is a list of options (spec
- *  §3.2): the value readable at rest, the options one click away. Choosing
- *  closes it and returns the focus to the fact. */
-function SheetSelector<T extends string>({
-  icon,
-  label,
-  listLabel,
-  value,
-  options,
-  title,
-  tour,
-  open,
-  onToggle,
-  onClose,
-  onChoose,
-}: {
-  icon: LucideIcon;
-  label: string;
-  listLabel: string;
-  value: T;
-  options: readonly OptionItem<T>[];
-  title: string;
-  tour?: string;
-  open: boolean;
-  onToggle: () => void;
-  onClose: () => void;
-  onChoose: (value: T) => void;
-}) {
-  const wrap = useRef<HTMLDivElement>(null);
-  const current = options.find((o) => o.value === value);
-  return (
-    <div ref={wrap} className="contents">
-      <Fact
-        icon={icon}
-        label={label}
-        caret
-        value={current?.label ?? value}
-        title={title}
-        popLabel={label}
-        tour={tour}
-        open={open}
-        onToggle={onToggle}
-        onClose={onClose}
-      >
-        <OptionList
-          options={options}
-          value={value}
-          ariaLabel={listLabel}
-          onChoose={(v) => {
-            onClose();
-            onChoose(v);
-            wrap.current?.querySelector<HTMLElement>('[aria-haspopup="dialog"]')?.focus();
-          }}
-        />
-      </Fact>
-    </div>
   );
 }

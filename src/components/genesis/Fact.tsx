@@ -4,7 +4,9 @@ import { LIFTED_GROUND } from "../../lib/menuStyles";
 import { FOCUS_RING } from "../controls/Button";
 
 interface Props {
-  icon: LucideIcon;
+  /** Left out where the fact is a row's value and the row already names it
+   *  (the New mission sheet's rows). */
+  icon?: LucideIcon;
   /** The key, in the label voice: `Runs on`. Always the start of the
    *  accessible name and the popover's heading, shown or not. */
   label: string;
@@ -121,11 +123,13 @@ export function Fact({ icon: Icon, label, keyless = false, caret = false, value,
   );
   const body = (
     <>
-      <Icon
-        size={14}
-        aria-hidden
-        className={`shrink-0 transition-colors duration-[var(--dur-quick)] ${open ? "text-octo-brass" : "text-octo-mute"}`}
-      />
+      {Icon && (
+        <Icon
+          size={14}
+          aria-hidden
+          className={`shrink-0 transition-colors duration-[var(--dur-quick)] ${open ? "text-octo-brass" : "text-octo-mute"}`}
+        />
+      )}
       {keyless ? (
         valueText
       ) : (

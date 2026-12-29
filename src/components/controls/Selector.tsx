@@ -4,8 +4,9 @@ import { Fact } from "../genesis/Fact";
 import { OptionList, type OptionItem } from "./OptionList";
 
 interface Props<T extends string> {
-  /** The icon at rest; an option's own icon replaces it when it has one. */
-  icon: LucideIcon;
+  /** The icon at rest; an option's own icon replaces it when it has one.
+   *  Left out in a row that already names the setting. */
+  icon?: LucideIcon;
   /** The key: the start of the accessible name and the popover's heading. */
   label: string;
   value: T;
