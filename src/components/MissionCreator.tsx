@@ -606,15 +606,15 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                           // An explicit branch is used verbatim (just trimmed) — mixed
                           // case and slashes like JIRA-123 or feat/Foo are valid git
                           // branches. Only the auto-suggested name (from the task) is
-                          // slugified. Matches octopush-mcp's verbatim behaviour.
+                          // slugified, as octopush-mcp does it.
                           setBranchOverride(branchOverride.trim() || null);
                         }}
                         maxLength={Math.max(BRANCH_NAME_MAX, branchOverride === null ? branchField.length : 0)}
                         title={`Edit it to set an exact name (e.g. feat/Foo). A new worktree goes to ${worktreeDisplayPath(projectPath, branch)}`}
                         aria-label="Branch name"
                         spellCheck={false}
-                        // As wide as its name (mono), so the pencil sits beside it
-                        // as the other rows' chevrons do.
+                        // As wide as its name (mono), so the pencil sits beside it,
+                        // where the other rows have a chevron.
                         style={{ width: `calc(${Math.max(branchField.length, 8) + 1}ch + 18px)` }}
                         className={ROW_INPUT}
                       />
@@ -659,7 +659,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                         Fetching PR #{fetchingPr.number}…
                       </span>
                     ) : (
-                      <span className="flex items-center text-[12.5px] leading-[1.3] text-octo-mute">
+                      <span className="flex items-center gap-1 text-[12.5px] leading-[1.3] text-octo-mute">
                         or
                         <PrPicker projectPath={projectPath} onPick={handlePickPr} />
                       </span>
