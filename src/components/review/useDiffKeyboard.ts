@@ -1,7 +1,16 @@
 import { useEffect } from "react";
 import { isModalOpen } from "../ModalShell";
 
+/** A stop of the keyboard focus: a hunk, or (`hunkIdx` -1) the card of a file
+ *  with no hunk, a binary's, so `v`, Space and `o` still have a file to act on. */
 export interface FlatHunk { fileIdx: number; hunkIdx: number; }
+
+/** The focus stops of a diff, in reading order. */
+export function focusStops(files: { hunks: unknown[] }[]): FlatHunk[] {
+  return files.flatMap((f, fi) =>
+    f.hunks.length === 0 ? [{ fileIdx: fi, hunkIdx: -1 }] : f.hunks.map((_, hi) => ({ fileIdx: fi, hunkIdx: hi })),
+  );
+}
 export type NavKey = "j" | "k" | "]" | "[";
 
 export function nextFocus(flat: FlatHunk[], current: number, key: NavKey): number {

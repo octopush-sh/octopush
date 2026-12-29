@@ -1055,7 +1055,7 @@ describe("MissionControl", () => {
     expect(onJumpToAttention).toHaveBeenCalledWith("ws-x", "chat");
   });
 
-  it("selecting the command an attention card names doesn't open it; a plain click still does (#1898)", () => {
+  it("selecting the command an attention card names doesn't open it; a plain click on the card still does (#1898, #2000)", () => {
     useAttentionStore.setState({
       flagsByWs: { "ws-x": { kind: "chat", at: 1_000, since: 1_000, reason: "approval", detail: "git push --force" } },
     });
@@ -1071,8 +1071,13 @@ describe("MissionControl", () => {
     fireEvent.click(line, { clientX: 120, clientY: 5 });
     expect(onJumpToAttention).not.toHaveBeenCalled();
     window.getSelection()!.removeAllRanges();
+    // A press on the words is theirs, so a double-click selects one (#2000).
     fireEvent.mouseDown(line, { clientX: 5, clientY: 5 });
     fireEvent.click(line, { clientX: 5, clientY: 5 });
+    expect(onJumpToAttention).not.toHaveBeenCalled();
+    const title = screen.getByText("Alpha");
+    fireEvent.mouseDown(title, { clientX: 5, clientY: 5 });
+    fireEvent.click(title, { clientX: 5, clientY: 5 });
     expect(onJumpToAttention).toHaveBeenCalledWith("ws-x", "chat");
   });
 

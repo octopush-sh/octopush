@@ -54,6 +54,22 @@ describe("changeStats", () => {
     expect(s.byFile["docs/plan.md"]).toEqual({ added: 2, removed: 0 });
   });
 
+  it("keys files git quoted by their name on disk", () => {
+    const diff = [
+      'diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"',
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      'diff --git "a/Shot 10.11\\342\\200\\257AM.md" "b/Shot 10.11\\342\\200\\257AM.md"',
+      "@@ -0,0 +1 @@",
+      "+c",
+    ].join("\n");
+    expect(changeStats(diff).byFile).toEqual({
+      "café.ts": { added: 1, removed: 1 },
+      "Shot 10.11 AM.md": { added: 1, removed: 0 },
+    });
+  });
+
   it("has no entry for a file with no hunk", () => {
     expect(changeStats(DIFF).byFile["logo.png"]).toBeUndefined();
     expect(changeStats("")).toEqual({ byFile: {}, complete: true });
