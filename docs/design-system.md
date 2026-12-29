@@ -1570,17 +1570,17 @@ Spec §4.5. The navigator and the canvas sit on the well (§1.3), 12px apart; wh
 
 ### The New mission sheet (Atelier, refined, 2026-11-30, #1352)
 
-Spec §3.6, §3.7, §4.6. The wizard sheet pattern, as `MissionCreator` draws it:
+Spec §3.6, §3.7, §4.6; two steps and quiet rows since #2155. The wizard sheet pattern, as `MissionCreator` draws it:
 
 - **Frame:** `ModalShell` (`closeOnBackdrop={false}`: like a macOS sheet it never closes on an outside click; `yieldEscape`: an inner menu or popover keeps its Escape), 620px, `panel`, `border`, `rounded-sheet` (14px), `--lift-float`, over `--scrim`. It scrolls inside its body, never past the window (`max-h: 100vh − 48px`).
-- **Header (52px, a `hairline-soft` rule):** the project as a `Chip` with a small verdigris dot, the step index (mono number, sans name; current ivory and `aria-current="step"`, done sage, ahead mute), then Close (`X`, "Close · Esc").
-- **Body:** one serif headline (24px, upright) and one sans line in sage, then the step. Fields are 34px on the ground with the control edge (`border-strong`), brass while focused; labels sans 12.5/500.
-- **Footer (on the ground, a `hairline-soft` rule):** key hints in mono at the left, Back as a quiet button, the one primary at the right: **Continue ↵** (ink) on intermediate steps, the ceremonial CTA (**Begin the mission ⌘↵**) on the last.
-- **Focus across steps:** a step change never drops the focus to the page: the sheet (`tabIndex=-1`) holds it while the body crossfades, then the step's first field takes it on mount. A key hint like ↵ always sits in a mono `<kbd>`.
+- **Header (52px, a `hairline-soft` rule):** the project as a `Chip` with a small verdigris dot, the step index (mono number, sans name; current ivory and `aria-current="step"`, the other sage), then Close (`X`, "Close · Esc"). A step already answered says its answer, not its name: `1 Test a ticket` (#2155).
+- **Body:** one serif headline (24px, upright) and one sans line in sage, then the step. A step asks one thing: its field, 34px on the ground with the control edge (`border-strong`), brass while focused, named by the headline and an `aria-label`.
+- **Footer (on the ground, a `hairline-soft` rule):** key hints in mono at the left, or Back as a quiet button; the one ceremonial CTA (**Begin the mission ↵**) at the right of the last step. A step whose choices are their own way on (the cards) has no Continue. The hint names the key that works where the focus is: `↵`, or `⌘↵` in a field where Return is a new line.
+- **Focus across steps:** a step change never drops the focus to the page: the sheet (`tabIndex=-1`) holds it while the body crossfades, then the step's first field takes it on mount. A sheet a dialog opened names that field as the `ModalShell`'s `initialFocus`. A key hint like ↵ always sits in a mono `<kbd>`.
 - **A popover that only explains** and scrolls makes its scroll area a named region with `tabIndex=0`, so the keyboard can reach and scroll it.
 - **Choice cards (§3.7):** one radiogroup with one tab stop; each card on the sheet's ground (`bg`), 10px, `hairline-soft`, `border-strong` on hover; chosen: `brass-dim` edge, `brass-ghost` ground, brass icon. Title sans 13.5/600 with a 15px icon, one line of sage help, the key in a mono corner on `panel-2`.
-- **Facts row:** keyed facts with a chevron (`Fact` + `OptionList`), one popover at a time, rising above. A fact that can't change is a chip (`PR #42 head`); one that says nothing the sheet doesn't say already is left out.
-- **Switch rows:** inside a `hairline-soft` card with no lift: the mono name over one sans line of help, the `Switch` at the right.
+- **Quiet rows (#2155):** what the mission starts with, already filled in, under the one thing the step asks. One row each, at least 38px, split by `hairline-soft`: the key in the label voice in a 56px column, then the value, sans 12.5 or mono 12 in ivory, with no icon, because the row names it. A value is changed where it stands: a list behind a small chevron (`Selector`, `BaseBranchPicker`, both the keyless fact without its icon); a name in place, in a field that shows its edge under the pointer and while edited, with a mute `Pencil` beside it; a longer thing opens under its own row (`Reveal`), on the value's edge. What there is to say about a value sits under its row, in one line. What never changes for a person isn't a row.
+- **Switch rows:** the mono name over one sans line that says what turning it on costs, the `Switch` at the right, split by `hairline-soft`.
 
 ### Direct mode — canvas patterns
 
