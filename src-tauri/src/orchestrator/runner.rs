@@ -392,7 +392,7 @@ pub const VERDICT_CHANGES_NOTICE: &str = "Verdict: changes requested";
 
 /// Parse the LAST `VERDICT: PASS|CHANGES_REQUESTED` line from a review stage's
 /// output (case/space tolerant). `None` when absent or malformed, or when that
-/// line is Octopush's own `VERDICT: NONE` — the caller then falls back to a
+/// line is Octopush's own `VERDICT: NONE` (alone or `NONE (…`) — the caller then falls back to a
 /// gated checkpoint rather than looping blindly.
 pub fn parse_verdict(text: &str) -> Option<crate::orchestrator::types::ReviewVerdict> {
     use crate::orchestrator::types::ReviewVerdict;
@@ -409,8 +409,9 @@ pub fn parse_verdict(text: &str) -> Option<crate::orchestrator::types::ReviewVer
             found = Some(ReviewVerdict::ChangesRequested);
         } else if rest.starts_with("PASS") {
             found = Some(ReviewVerdict::Pass);
-        } else if rest.starts_with("NONE") {
-            // Octopush withdrew the one above (`cli_runner::PASS_WITHDRAWN`).
+        } else if rest == "NONE" || rest.starts_with("NONE (") {
+            // Octopush withdrew the one above (`cli_runner::PASS_WITHDRAWN`);
+            // a reviewer's "Verdict: none of these block" withdraws nothing.
             found = None;
         }
     }

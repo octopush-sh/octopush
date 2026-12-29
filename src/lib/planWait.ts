@@ -15,6 +15,12 @@ export function isPlanLimitHalt(error: string | null | undefined): boolean {
   return !!error && error.includes(PLAN_LIMIT_MARKER);
 }
 
+/** A stage error as the director reads it: a plan limit's marker is for the
+ *  app, never shown. */
+export function withoutPlanMarker(error: string): string {
+  return error.replace(PLAN_LIMIT_MARKER, "").trim();
+}
+
 /** The stage the Direct canvas's decision bar acts on. A run can hold
  *  several at once (a plan limit beside a sibling's gate, halt or question):
  *  the one that needs a decision comes first, so its bar shows (and takes the

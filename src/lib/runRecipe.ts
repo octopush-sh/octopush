@@ -44,11 +44,10 @@ export interface RunRecipe {
 /** What start and save answer when the project changed since the report. */
 export const CHANGED_SINCE = "The project changed since you looked; review it again.";
 
-/** The mode, sandbox and ship-nothing posture a recipe would run under. */
+/** The mode and sandbox a recipe would run under. */
 export interface RecipePosture {
   mode: string;
   sandboxed: boolean;
-  shipsNothing: boolean;
 }
 
 /** What `run_recipes` reads for the dialog. */
@@ -232,12 +231,11 @@ export function recipePromise(recipe: RunRecipe, port: number | null): string {
   }
 }
 
-/** The posture line under the command: `Ask first · sandboxed · ships nothing`. */
+/** The posture line under the command: `Ask first · sandboxed`. */
 export function postureLine(posture: RecipePosture | null): string | null {
   if (!posture) return null;
   const parts = [posture.mode];
   if (posture.sandboxed) parts.push("sandboxed");
-  if (posture.shipsNothing) parts.push("ships nothing");
   return parts.join(" · ");
 }
 

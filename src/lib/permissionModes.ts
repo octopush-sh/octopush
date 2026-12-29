@@ -4,10 +4,10 @@
 
 export type PermissionMode = "plan" | "ask" | "edit";
 
-/** A conversation's mode as stored, as its turns run it, and whether a
- *  read-only mission forces Plan only (then the control can't change it),
- *  all three as `get_thread_permission_mode` reads them from the backend's
- *  own rule (`permissions::thread_mode_state`). */
+/** A conversation's mode as stored and as its turns run it, as
+ *  `get_thread_permission_mode` reads them from the backend's own rule
+ *  (`permissions::thread_mode_state`). No mission forces a mode (#2155), so
+ *  `forced` is always false. */
 export interface ThreadMode {
   stored: PermissionMode;
   effective: PermissionMode;
@@ -40,9 +40,6 @@ export const PERMISSION_MODE_HELP: Record<PermissionMode, string> = {
 
 /** The chord that cycles the mode, only while the focus is in the Composer. */
 export const MODE_CHORD = "⌘⌥P";
-
-/** What the control says while a read-only mission forces Plan only. */
-export const FORCED_HINT = "This workspace's mission is read-only, so Talk works in Plan only here.";
 
 /** The mode after `mode` in the cycle. Pure. */
 export function nextPermissionMode(mode: PermissionMode): PermissionMode {

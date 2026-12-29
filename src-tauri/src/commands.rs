@@ -2022,17 +2022,16 @@ pub async fn delete_workspace(
 
     // Its sandbox build caches go with it, unless another workspace still
     // has the same folder, an archived one too (it can be restored); one that
-    // can't be ruled out keeps them. Off the IPC thread: a cargo or npm cache
-    // can be large.
-    if let Some(path) = db_path {
-        if !crate::workspace::is_a_worktree(&state.db, &path) {
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = crate::orchestrator::sandbox::remove_workspace_build_caches(&path) {
-                    tracing::warn!(error = %e, "could not remove the workspace's build caches");
-                }
-            });
-        }
-    }
+    // can't be ruled out keeps them. Off the IPC thread: the disk is asked
+    // whose folder it is, and a cargo or npm cache can be large.
+    let db = std::sync::Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace::remove_kept_for(&db, db_path, |folder| {
+            if let Err(e) = crate::orchestrator::sandbox::remove_workspace_build_caches(&folder) {
+                tracing::warn!(error = %e, "could not remove the workspace's build caches");
+            }
+        });
+    });
     Ok(())
 }
 
@@ -2809,7 +2808,7 @@ pub async fn revoke_project_mcp_server(
 ) -> AppResult<bool> {
     let project = match (project_id, workspace_path) {
         (Some(p), _) => Some(p),
-        (None, Some(w)) => state.db.lock().project_id_for_worktree(&w)?,
+        (None, Some(w)) => crate::workspace::project_at(&state.db, &w)?,
         (None, None) => None,
     };
     let project = project.ok_or_else(|| AppError::Other("No project to revoke the server in.".into()))?;
@@ -2897,9 +2896,8 @@ pub async fn set_thread_mcp_server(
 
 /// A Talk conversation's permission mode (#1146), as stored and as its
 /// turns run it: `plan` (Plan only), `edit` (Edit freely, also every
-/// conversation that never set one) or `ask`. `effective` is `plan` when the
-/// workspace's active mission is read-only, whatever is stored, and
-/// `forced` says so (Plan only stored too), so the Composer locks its control.
+/// conversation that never set one) or `ask`. `effective` is the one in
+/// force, which no mission changes (#2155); `forced` stays false.
 #[derive(serde::Serialize)]
 pub struct ThreadPermissionMode {
     stored: &'static str,
@@ -3494,7 +3492,7 @@ pub async fn get_run(
 
 /// What [`get_run`] answers, from the store alone.
 pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id: &str) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
+    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), (posture, by_routine), first_build, journal, ends_with, earlier_loops) = {
         let db = store.lock();
         let run = db.get_run(run_id)?;
         let first_build = match &run {
@@ -3516,7 +3514,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
             db.ran_models(run_id)?,
             (db.refused_call_counts(run_id)?, db.stage_evidence(run_id)?),
             (db.stage_contexts(run_id)?, db.stage_compact_points(run_id)?),
-            db.run_posture(run_id)?,
+            (db.run_posture(run_id)?, db.run_routine_id(run_id)?.is_some()),
             first_build,
             if first_build { db.first_build_journal(run_id)? } else { Vec::new() },
             ends_with,
@@ -3599,6 +3597,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
         "provenanceSubjects": provenance_subjects,
         "firstBuild": first_build,
         "posture": posture,
+        "byRoutine": by_routine,
         "autoDecisions": tally.auto_decisions,
         "boundaryRefusals": tally.boundary_refusals,
         "boundaryProof": tally.proof,
@@ -4654,7 +4653,7 @@ pub async fn update_run_stage(
     max_iterations: Option<i64>,
     loop_mode: Option<String>,
 ) -> AppResult<()> {
-    // A model that runs on Codex in a mission that ships nothing (#1275).
+    // A model that runs on Codex in a Routine's run that ships nothing (#1275).
     crate::orchestrator::launch::refuse_edit_in_ship_nothing(&state.db, &run_id, &stage_id, agent_model.as_deref())?;
     // A First build keeps its last gate (#1318).
     if checkpoint == Some(false) {
@@ -5347,8 +5346,10 @@ fn terminal_session_options(
 /// says so. Called every few seconds (`lib.rs`), so a mission that comes to
 /// ship nothing, in the app or through `octopush-mcp`, reaches terminals
 /// already open, attached or not. A terminal whose barrier can't be set up
-/// is stopped rather than left running outside it. Talk's own shells and
-/// background commands keep their own rules. Then each terminal's proof is
+/// is stopped rather than left running outside it; one whose mission the
+/// database can't say this time is left as it is until the next round.
+/// Talk's own shells and background commands keep their own rules. Then each
+/// terminal's proof is
 /// judged (#1787, `PtyManager::judge_proofs`): a shell that hasn't reported
 /// after its startup files, or that an exec replaced, gets its pane's line,
 /// and nothing more. Only while its mission still ships nothing: a terminal
@@ -5423,12 +5424,10 @@ fn unheld_barrier(
 /// first hands over). The sweep's verdict
 /// stands: the shell isn't read again, nor restarted twice for a posture
 /// (`PtyManager::restart_judged`, #1725). `Ok(true)` while the mission
-/// ships nothing.
+/// ships nothing (`ship_barrier::sweep_env_for`).
 fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<bool> {
-    if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
-        return Ok(false);
-    }
-    if unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
+    let Some(barrier) = crate::ship_barrier::sweep_env_for(&state.db, ws) else { return Ok(false) };
+    if unheld_barrier(app, state, t, barrier)?.is_none() {
         return Ok(true);
     }
     let (label, cwd) = {
@@ -5446,19 +5445,15 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
 
 /// [`restart_unheld_terminals`] for a Run session opened on a workspace's
 /// worktree, with the environment `create_session` gives one. `Ok(true)`
-/// while a mission there ships nothing (`ship_barrier::ships_nothing_at`).
+/// while a mission there ships nothing (`ship_barrier::sweep_env_at`).
 fn restart_session_if_unheld(
     app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     session: &Session,
 ) -> AppResult<bool> {
-    if !crate::ship_barrier::ships_nothing_at(&state.db, &session.project_root) {
-        return Ok(false);
-    }
-    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for_root(&state.db, &session.project_root))? else {
-        return Ok(true);
-    };
+    let Some(barrier) = crate::ship_barrier::sweep_env_at(&state.db, &session.project_root) else { return Ok(false) };
+    let Some(barrier) = unheld_barrier(app, state, t, barrier)? else { return Ok(true) };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
     if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root) {
         guard.set_ports(block);
@@ -8032,9 +8027,8 @@ pub async fn revert_hunk(workspace_path: String, hunk_text: String) -> AppResult
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::own_git(&workspace_path)
         .args(["apply", "--reverse", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -8059,9 +8053,8 @@ pub async fn apply_hunk(workspace_path: String, hunk_text: String) -> AppResult<
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::own_git(&workspace_path)
         .args(["apply", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -8086,9 +8079,8 @@ pub async fn stage_hunk(workspace_path: String, hunk_text: String) -> AppResult<
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["apply", "--cached", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -8103,9 +8095,8 @@ pub async fn stage_hunk(workspace_path: String, hunk_text: String) -> AppResult<
 #[tauri::command]
 pub async fn stage_all_changes(workspace_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "-A"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
 
@@ -8120,9 +8111,8 @@ pub async fn stage_all_changes(workspace_path: String) -> AppResult<()> {
 #[tauri::command]
 pub async fn stage_file(workspace_path: String, file_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8137,9 +8127,8 @@ pub async fn stage_file(workspace_path: String, file_path: String) -> AppResult<
 #[tauri::command]
 pub async fn unstage_all_changes(workspace_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["reset", "HEAD", "--"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git reset: {e}")))?;
     if !output.status.success() {
@@ -8155,18 +8144,16 @@ pub async fn unstage_all_changes(workspace_path: String) -> AppResult<()> {
 pub async fn unstage_file(workspace_path: String, file_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
     // Try `git restore --staged` first (Git 2.23+).
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["restore", "--staged", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git restore: {e}")))?;
     if output.status.success() {
         return Ok(());
     }
     // Fall back to `git reset HEAD -- <path>` for older git or empty repos.
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["reset", "HEAD", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git reset: {e}")))?;
     if !output.status.success() {
@@ -8198,10 +8185,9 @@ pub async fn resolve_conflict_take(
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::with_hooks(&workspace_path)
         .args(["checkout", flag, "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git checkout: {e}")))?;
     if !output.status.success() {
@@ -8210,10 +8196,9 @@ pub async fn resolve_conflict_take(
         return Err(AppError::Other(friendly_git_error(&stderr)));
     }
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::with_hooks(&workspace_path)
         .args(["add", "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8229,10 +8214,9 @@ pub async fn resolve_conflict_take(
 pub async fn mark_conflict_resolved(workspace_path: String, file: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8572,9 +8556,8 @@ pub(crate) fn commit_with_trailers(
     }
 
     // Return the new HEAD short SHA so the frontend can show a confirmation.
-    let head = std::process::Command::new("git")
+    let head = crate::own_git::own_git(workspace_path)
         .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to read HEAD: {e}")))?;
     Ok(String::from_utf8_lossy(&head.stdout).trim().to_string())
@@ -9492,9 +9475,8 @@ pub async fn push_branch_in(
     }
 
     // Read current branch shorthand to pass as upstream target.
-    let branch_out = std::process::Command::new("git")
+    let branch_out = crate::own_git::own_git(&workspace_path)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to read branch: {e}")))?;
     let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
@@ -10744,16 +10726,14 @@ pub(crate) fn discard_file_inner(workspace_path: &str, file_path: &str) -> AppRe
     }
 
     // Is the file tracked (exists in HEAD)?
-    let tracked = std::process::Command::new("git")
+    let tracked = crate::own_git::own_git(workspace_path)
         .args(["cat-file", "-e", &format!("HEAD:{file_path}")])
-        .current_dir(workspace_path)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if tracked {
-        let output = std::process::Command::new("git")
+        let output = crate::own_git::with_hooks(workspace_path)
             .args(["restore", "--staged", "--worktree", "--", file_path])
-            .current_dir(workspace_path)
             .output()
             .map_err(|e| AppError::Other(format!("failed to run git restore: {e}")))?;
         if !output.status.success() {
@@ -10763,9 +10743,8 @@ pub(crate) fn discard_file_inner(workspace_path: &str, file_path: &str) -> AppRe
     } else {
         // Not in HEAD. It may still be staged as a new file — drain that index
         // entry first (best-effort), then delete the worktree copy (file or dir).
-        let _ = std::process::Command::new("git")
+        let _ = crate::own_git::with_hooks(workspace_path)
             .args(["restore", "--staged", "--", file_path])
-            .current_dir(workspace_path)
             .output();
         if full.is_dir() {
             std::fs::remove_dir_all(&full)
@@ -11040,6 +11019,17 @@ pub async fn claude_user_hooks_off_note() -> AppResult<Option<String>> {
     .map_err(|e| AppError::Other(format!("hooks note task failed: {e}")))
 }
 
+/// Direct launcher, on a crew with a Claude Code CLI stage: "~/.claude/settings.json
+/// isn't valid JSON (line 3): crew stages skip the whole file, …" (#1937).
+/// Reads the user's settings file only, and never quotes it; `None` when
+/// Octopush knows of nothing wrong with it.
+#[tauri::command]
+pub async fn claude_user_settings_note() -> AppResult<Option<String>> {
+    tokio::task::spawn_blocking(crate::readiness::claude_settings_note)
+        .await
+        .map_err(|e| AppError::Other(format!("settings note task failed: {e}")))
+}
+
 /// Direct launcher: the line saying Codex will skip this repo's `.codex/`
 /// settings and MCP servers because the project isn't trusted in Codex, and
 /// how to trust it. Reads Codex's config only; `None` when the repo has no
@@ -11054,6 +11044,18 @@ pub async fn codex_trust_note(workspace_path: String) -> AppResult<Option<CodexT
     })
     .await
     .map_err(|e| AppError::Other(format!("codex trust task failed: {e}")))
+}
+
+/// The MCP servers a read-only Claude Code stage in this workspace goes
+/// without (#2044): the repo's `.mcp.json` and the user's own, from Claude
+/// Code's state file. Read-only; empty when there are none or they can't be read.
+#[tauri::command]
+pub async fn claude_withheld_mcp_servers(workspace_path: String) -> AppResult<Vec<String>> {
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::cli_runner::withheld_mcp_servers_in(std::path::Path::new(&workspace_path))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("MCP server read failed: {e}")))
 }
 
 #[derive(serde::Serialize, Clone, Debug, PartialEq)]
@@ -11118,28 +11120,63 @@ pub(crate) async fn repo_hooks_notice_in(
 ) -> AppResult<Option<RepoHooksNotice>> {
     let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
     let Some(hooks) = read.await else { return Ok(None) };
-    let ships_nothing = checkout_ships_nothing(&db.lock(), workspace_id.as_deref(), &workspace_path);
+    let ships_nothing = checkout_ships_nothing(db, workspace_id.as_deref(), &workspace_path);
     let switches = switches.read_async().await;
     let path = std::path::PathBuf::from(&workspace_path);
     let unmarked = hooks.clone();
     let hooks = tokio::task::spawn_blocking(move || switches.mark(hooks, &path, ships_nothing)).await.unwrap_or(unmarked);
-    let db = db.lock();
-    let project_id = match workspace_id.as_deref().map(|id| db.get_workspace(id)).transpose()?.flatten() {
+    let workspace = workspace_id.as_deref().map(|id| db.lock().get_workspace(id)).transpose()?.flatten();
+    let project_id = match workspace {
         Some(ws) => Some(ws.project_id),
-        None => db.project_id_for_worktree(&workspace_path)?,
+        None => crate::workspace::project_at(db, &workspace_path)?,
     };
-    repo_hooks_notice_for(&db, hooks, project_id).map(Some)
+    repo_hooks_notice_for(&db.lock(), hooks, project_id).map(Some)
 }
 
-/// Whether the active mission of workspace `workspace_id` ships nothing, or,
-/// with no workspace named, that of any live one whose worktree is `path`.
-/// One that can't be read counts as one that does: hooks then read as on,
-/// and are asked about.
-pub(crate) fn checkout_ships_nothing(db: &crate::db::Db, workspace_id: Option<&str>, path: &str) -> bool {
-    let ships_nothing = |id: &str| crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(id));
+/// Beside a stage `launch::refuse_what_came_back` stopped (#2083): what the
+/// repo's config runs in `workspace_path`, marked off with what run `run_id`
+/// still keeps off there, read as the stage reads it, so "Run with these"
+/// approves what the stage asks for, whatever today's settings say. `None`
+/// when the run is gone or the config can't be read in full: there is
+/// nothing to approve, and the halt's reason says what to fix. Read-only.
+#[tauri::command]
+pub async fn repo_hooks_halt_notice(
+    state: State<'_, AppState>,
+    run_id: String,
+    workspace_path: String,
+) -> AppResult<Option<RepoHooksNotice>> {
+    repo_hooks_halt_notice_in(&state.db, &crate::repo_hooks::SwitchSource::this_mac(), run_id, workspace_path).await
+}
+
+/// [`repo_hooks_halt_notice`], the managed settings read from `switches`.
+pub(crate) async fn repo_hooks_halt_notice_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    switches: &crate::repo_hooks::SwitchSource,
+    run_id: String,
+    workspace_path: String,
+) -> AppResult<Option<RepoHooksNotice>> {
+    let (workspace_id, pinned, ships_nothing) = {
+        let db = db.lock();
+        let Some(run) = db.get_run(&run_id)? else { return Ok(None) };
+        let ships_nothing = crate::orchestrator::launch::run_ships_nothing(&db, &run)?;
+        (run.workspace_id, db.run_pinned_off(&run_id)?, ships_nothing)
+    };
+    let held = pinned.held(ships_nothing, switches.managed().await.as_deref());
+    let checkout = std::path::PathBuf::from(&workspace_path);
+    let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || crate::repo_hooks::read_strict(&checkout));
+    let Ok(Some(hooks)) = read.await else { return Ok(None) };
+    let project_id = db.lock().get_workspace(&workspace_id)?.map(|ws| ws.project_id);
+    repo_hooks_notice_for(&db.lock(), hooks.turned_off(held), project_id).map(Some)
+}
+
+/// Whether a crew a person starts in workspace `workspace_id` ships nothing,
+/// or, with no workspace named, one started in the folder `path`: never, since
+/// no mission holds it (#2155, `permissions::mission_ships_nothing`). A
+/// Routine's crew asks `launch::routines_ship_nothing` instead.
+pub(crate) fn checkout_ships_nothing(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: Option<&str>, path: &str) -> bool {
     match workspace_id {
-        Some(id) => ships_nothing(id),
-        None => db.live_workspaces_at(path).map_or(true, |ids| ids.iter().any(|id| ships_nothing(id))),
+        Some(id) => crate::permissions::mission_ships_nothing(&db.lock().active_mission_for_workspace(id)),
+        None => crate::ship_barrier::live_mission_ships_nothing_at(db, path),
     }
 }
 
@@ -11174,8 +11211,8 @@ pub struct RepoHooksTarget {
     pub project_name: String,
     pub source: crate::routines::HooksSource,
     pub routine_id: Option<String>,
-    /// The workspace a fixed Routine runs in: its mission says whether hooks
-    /// are turned on there (#1822).
+    /// The workspace a fixed Routine runs in: its mission says whether the
+    /// Routine's runs turn hooks on there (#1822).
     pub workspace_id: Option<String>,
     /// The version the Routine's last fire read in its checkout and skipped
     /// on, while it still isn't approved: shown instead of the preview, so
@@ -11343,14 +11380,14 @@ pub(crate) async fn unapproved_repo_hooks_in(
 ) -> AppResult<RepoHooksReview> {
     let targets = repo_hooks_targets(&db.lock(), project_ids)?;
     let read = read_repo_hooks_targets(targets).await;
-    let ships_nothing: Vec<bool> = {
-        let db = db.lock();
-        let of = |t: &RepoHooksTarget| match &t.source {
-            crate::routines::HooksSource::Checkout(path) => checkout_ships_nothing(&db, t.workspace_id.as_deref(), path),
-            crate::routines::HooksSource::Commit { .. } => false,
-        };
-        read.iter().map(|(t, _)| of(t)).collect()
+    // As each one's crew would meet it: a Routine's in its fixed workspace is
+    // held by that workspace's mission, a person's by none (#2155).
+    let ships_nothing = |t: &RepoHooksTarget| match (&t.source, &t.routine_id, &t.workspace_id) {
+        (crate::routines::HooksSource::Commit { .. }, ..) => false,
+        (_, Some(_), Some(ws)) => crate::orchestrator::launch::routines_ship_nothing(&db.lock(), ws),
+        (crate::routines::HooksSource::Checkout(path), ..) => checkout_ships_nothing(db, t.workspace_id.as_deref(), path),
     };
+    let ships_nothing: Vec<bool> = read.iter().map(|(t, _)| ships_nothing(t)).collect();
     let switches = switches.read_async().await;
     let unmarked = read.clone();
     let marked = tokio::task::spawn_blocking(move || {
@@ -11466,8 +11503,11 @@ pub async fn readiness_check(
     let login = crate::claude_login::load(&state.db.lock()).ok().flatten().map(|l| l.expires_at);
     // The Codex CLI row only when a saved crew or Routine runs a Codex stage.
     let want_codex = crate::readiness::wants_codex(&state.db.lock());
+    // The Claude Code settings row only when one runs a Claude Code CLI stage (#1937).
+    let want_claude_settings = crate::readiness::wants_claude_cli(&state.db.lock());
     let ask_claude = ask_claude.unwrap_or(false);
-    let (checks, probed) = tokio::task::spawn_blocking(move || crate::readiness::run_all(login, ask_claude, want_codex))
+    let (checks, probed) =
+        tokio::task::spawn_blocking(move || crate::readiness::run_all(login, ask_claude, want_codex, want_claude_settings))
         .await
         .map_err(|e| AppError::Other(format!("readiness task failed: {e}")))?;
     // Signed in with a date: stored. Signed out: the stored end is cleared,

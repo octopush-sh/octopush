@@ -54,6 +54,18 @@ describe("StageFlow — quiet crew line", () => {
     expect(screen.queryByText(/^model:/)).not.toBeInTheDocument();
   });
 
+  it("marks a stage that goes without MCP servers, and says which in its card (#2044)", () => {
+    const line = "MCP tools are off for this read-only stage; Claude Code can't tell which ones only read. Withheld: github.";
+    const mcpWithheld = vi.fn((s: { position: number }) => (s.position === 1 ? line : null));
+    render(<StageFlow stages={stages} overrides={{}} onOverride={vi.fn()} mcpWithheld={mcpWithheld} />);
+    const marks = screen.getAllByTestId("launcher-mcp-withheld");
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toHaveAttribute("title", line);
+    expect(screen.queryByTestId("crew-card-mcp-withheld")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit the crew" }));
+    expect(screen.getByTestId("crew-card-mcp-withheld")).toHaveTextContent(line);
+  });
+
   it("shows the overridden model in mute on the line", () => {
     render(<StageFlow stages={stages} overrides={{ 0: "override-0" }} onOverride={vi.fn()} />);
     expect(screen.getByText("· override-0")).toBeInTheDocument();
