@@ -110,13 +110,7 @@ function runsTone(used: number, limit: number | null): string {
  * lands on "Begin the run" only when brief + ensemble + quota + concurrency
  * are all satisfied; until then the CTA is a ghost.
  */
-<<<<<<< HEAD
-export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, onBegin, executingRun, onEditPipeline, onOpenFile }: Props) {
-||||||| 8ef23cbd
-export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, onBegin, executingRun, onEditPipeline }: Props) {
-=======
-export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, active = true, onBegin, executingRun, onEditPipeline }: Props) {
->>>>>>> origin/main
+export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, active = true, onBegin, executingRun, onEditPipeline, onOpenFile }: Props) {
   // The First build crew runs only as a new project's first build (#1318).
   const allPipelines = usePipelineStore((s) => s.pipelines);
   const pipelines = useMemo(() => launchablePipelines(allPipelines), [allPipelines]);
@@ -360,11 +354,10 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesClaudeCode, cli?.version]);
-<<<<<<< HEAD
   // The repo's Claude Code auto memory, shared by every worktree and crew of
   // it, past the 200 lines / 25 KB Claude Code loads (#2009). A sandboxed
   // stage runs with auto memory off, so only an unsandboxed one hears of it.
-  const memorySandboxed = missionRunsSandboxed(execIsolation, gitIsolation);
+  const memorySandboxed = missionRunsSandboxed(execIsolation);
   const [autoMemory, setAutoMemory] = useState<AutoMemoryOverLimit | null>(null);
   useEffect(() => {
     setAutoMemory(null);
@@ -375,8 +368,6 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesClaudeCode, memorySandboxed, workspacePath]);
-||||||| 8ef23cbd
-=======
   // The user's own ~/.claude/settings.json that a crew stage's claude -p
   // would skip without a word (#1937): amber, since its rules and hooks are
   // gone, but the run can still begin. The file is fixed outside Octopush, so
@@ -400,7 +391,6 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       window.removeEventListener("focus", read);
     };
   }, [usesClaudeCode, active]);
->>>>>>> origin/main
   // A Codex stage in a repo whose .codex/ config Codex will skip, because the
   // project isn't trusted in Codex. Octopush never trusts it for the user.
   const usesCodex = !!selected && crewUsesCodex(effectiveStages, overrides);
@@ -861,7 +851,6 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 <span className="min-w-0 break-words">{homeInstructionsLine}</span>
               </p>
             )}
-<<<<<<< HEAD
             {autoMemory && (
               <div data-tour="direct-launcher-auto-memory" data-testid="launcher-auto-memory" className="octo-rise-in flex items-start gap-2 px-1">
                 <AlertTriangle size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-warning" />
@@ -884,8 +873,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   )}
                 </div>
               </div>
-||||||| 8ef23cbd
-=======
+            )}
             {userSettingsLine && (
               <p
                 data-tour="direct-launcher-user-settings"
@@ -896,7 +884,6 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
                 <span className="min-w-0 break-words">{userSettingsLine}</span>
               </p>
->>>>>>> origin/main
             )}
             <RetiringModelLine
               key={`retiring-${selected.pipeline.id}`}

@@ -34,12 +34,8 @@ const cliVersionMock = vi.hoisted(() => vi.fn());
 const floorNoteMock = vi.hoisted(() => vi.fn());
 const knownBadMock = vi.hoisted(() => vi.fn());
 const homeInstructionsMock = vi.hoisted(() => vi.fn());
-<<<<<<< HEAD
 const autoMemoryMock = vi.hoisted(() => vi.fn());
-||||||| 8ef23cbd
-=======
 const userSettingsMock = vi.hoisted(() => vi.fn());
->>>>>>> origin/main
 const codexTrustMock = vi.hoisted(() => vi.fn());
 const repoHooksMock = vi.hoisted(() => vi.fn());
 const skillShellOffMock = vi.hoisted(() => vi.fn());
@@ -57,13 +53,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
   return {
     ...actual,
     ipc: {
-<<<<<<< HEAD
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, autoMemoryNote: autoMemoryMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
-||||||| 8ef23cbd
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
-=======
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, claudeUserSettingsNote: userSettingsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
->>>>>>> origin/main
+      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, autoMemoryNote: autoMemoryMock, claudeUserSettingsNote: userSettingsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
       planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock, managedClaudeEffort: managedEffortMock,
@@ -105,14 +95,10 @@ beforeEach(() => {
   knownBadMock.mockResolvedValue(null);
   homeInstructionsMock.mockReset();
   homeInstructionsMock.mockResolvedValue(null);
-<<<<<<< HEAD
   autoMemoryMock.mockReset();
   autoMemoryMock.mockResolvedValue(null);
-||||||| 8ef23cbd
-=======
   userSettingsMock.mockReset();
   userSettingsMock.mockResolvedValue(null);
->>>>>>> origin/main
   codexTrustMock.mockReset();
   codexTrustMock.mockResolvedValue(null);
   repoHooksMock.mockReset();
@@ -739,7 +725,6 @@ describe("PipelineSetup Claude Code version preflight", () => {
     expect(screen.queryByTestId("launcher-claude-home-instructions")).not.toBeInTheDocument();
   });
 
-<<<<<<< HEAD
   describe("auto memory past its load limit (#2009)", () => {
     const over = {
       path: "/Users/dev/.claude/projects/-Users-dev-repo/memory/MEMORY.md",
@@ -790,8 +775,8 @@ describe("PipelineSetup Claude Code version preflight", () => {
       const note = await screen.findByTestId("launcher-auto-memory");
       expect(within(note).queryByRole("button")).toBeNull();
     });
-||||||| 8ef23cbd
-=======
+  });
+
   it("warns in amber when the user's own Claude Code settings won't load in a Claude Code stage, and still begins", async () => {
     storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
     const note =
@@ -851,7 +836,6 @@ describe("PipelineSetup Claude Code version preflight", () => {
     await screen.findByTestId("estimate-range");
     expect(userSettingsMock).not.toHaveBeenCalled();
     expect(screen.queryByTestId("launcher-claude-user-settings")).not.toBeInTheDocument();
->>>>>>> origin/main
   });
 
   it("reads the version for a Codex stage escalating to Claude, and names the model", async () => {
