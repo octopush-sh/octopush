@@ -564,11 +564,21 @@ pub struct FreshBranch {
     pub branch: String,
     /// Whether it has the commit asked about; `None` when none was.
     pub has_commit: Option<bool>,
+    /// The first of the others that has commits it doesn't: the two went
+    /// separate ways.
+    pub apart: Option<ApartBranch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApartBranch {
+    pub branch: String,
+    pub has_commit: Option<bool>,
 }
 
 /// The first of `branches` (local, or remote-tracking as `origin/x`), or a
-/// later one that has all its commits and more. Two that went separate ways
-/// can't be told apart, so the earlier stays. Also whether the one chosen has
+/// later one that has all its commits and more. Of two that went separate ways
+/// the earlier stays, and the other is named (`apart`). Also whether each has
 /// `commit`; one that isn't in this repository is one it doesn't have. Local
 /// reads only.
 pub fn freshest_branch(path: &Path, branches: &[String], commit: Option<&str>) -> AppResult<FreshBranch> {
@@ -584,24 +594,37 @@ pub fn freshest_branch(path: &Path, branches: &[String], commit: Option<&str>) -
     let mut names = branches.iter();
     let first = names.next().ok_or_else(|| AppError::Other("no branch to read".into()))?;
     let mut best = (first, tip(first)?);
-    for name in names {
-        let Ok(id) = tip(name) else { continue };
-        if ahead(id, best.1) {
-            best = (name, id);
+    let others: Vec<(&String, git2::Oid)> = names.filter_map(|n| Some((n, tip(n).ok()?))).collect();
+    for (name, id) in &others {
+        if ahead(*id, best.1) {
+            best = (name, *id);
         }
     }
-    let has_commit = commit.map(|c| git2::Oid::from_str(c).is_ok_and(|c| c == best.1 || ahead(best.1, c)));
-    Ok(FreshBranch { branch: best.0.clone(), has_commit })
+    let has = |tip: git2::Oid| commit.map(|c| git2::Oid::from_str(c).is_ok_and(|c| c == tip || ahead(tip, c)));
+    let apart = others.iter().find(|(_, id)| *id != best.1 && !ahead(best.1, *id));
+    Ok(FreshBranch {
+        branch: best.0.clone(),
+        has_commit: has(best.1),
+        apart: apart.map(|(name, id)| ApartBranch { branch: name.to_string(), has_commit: has(*id) }),
+    })
 }
 
-/// The commit the last `git fetch` in `path` brought (`FETCH_HEAD`).
-pub fn fetched_head(path: &Path) -> AppResult<String> {
-    let repo = open_repo(path)?;
-    let head = repo
-        .revparse_single("FETCH_HEAD")
-        .and_then(|o| o.peel_to_commit())
-        .map_err(|e| AppError::Other(format!("read what was fetched: {e}")))?;
-    Ok(head.id().to_string())
+/// The commit at the first of `refs`, each a whole ref, that is there.
+pub(crate) fn commit_at<'r>(repo: &'r Repository, refs: &[String]) -> Option<git2::Commit<'r>> {
+    refs.iter().find_map(|r| repo.find_reference(r).ok()?.peel_to_commit().ok())
+}
+
+/// Whether a branch may be called `name` and mean only itself: one git can
+/// have, and not the short form of a ref of another kind in `repo`.
+pub fn is_plain_branch_name(repo: &Repository, name: &str) -> bool {
+    let qualified = |prefix: &str| name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'));
+    let remotes = repo.remotes().map(|r| r.iter().filter_map(|n| n.ok().flatten()).map(String::from).collect::<Vec<_>>());
+    is_git_ref_arg(name)
+        && !(is_hex_sha(name) && name.len() >= 40)
+        && !(name.ends_with("HEAD") && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+        && !["refs", "heads", "tags", "remotes"].iter().any(|p| qualified(p))
+        && !remotes.unwrap_or_default().iter().any(|r| qualified(r) || r == name)
+        && !["", "refs/", "refs/tags/"].iter().any(|p| repo.find_reference(&format!("{p}{name}")).is_ok())
 }
 
 /// Create `branch_name` from `from`, idempotently. Returns `true` if it created a
@@ -1170,11 +1193,9 @@ pub fn branch_pr_context(path: &Path, base: &str) -> AppResult<(String, Vec<Stri
         .map_err(|e| AppError::Other(format!("this branch has no commits yet: {e}")))?;
     let target = pr_target(&repo, base, current_branch(&repo).as_deref().unwrap_or(""));
     let mut refs: Vec<String> =
-        target.base_remote.iter().map(|r| format!("{r}/{}", target.base_branch)).collect();
-    refs.push(target.base_branch.clone());
-    let base_commit = refs
-        .iter()
-        .find_map(|r| repo.revparse_single(r).ok().and_then(|o| o.peel_to_commit().ok()))
+        target.base_remote.iter().map(|r| format!("refs/remotes/{r}/{}", target.base_branch)).collect();
+    refs.push(format!("refs/heads/{}", target.base_branch));
+    let base_commit = commit_at(&repo, &refs)
         .ok_or_else(|| AppError::Other(format!("base branch '{base}' not found")))?;
     let merge_base = repo
         .merge_base(base_commit.id(), head.id())

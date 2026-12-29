@@ -23,7 +23,6 @@ vi.mock("../lib/ipc", () => ({
     ensurePrBranch: vi.fn(),
     getIssue: vi.fn(),
     freshestBranch: vi.fn(),
-    pullRequestState: vi.fn(),
   },
 }));
 
@@ -82,9 +81,13 @@ function beginMission() {
   fireEvent.click(begin());
 }
 
-/** The regions that are read out: under From, and in the Setup row. */
+/** What a pick answers when the head is on `branch` now. */
+const picked = (branch: string) => ({ state: "open" as const, branch });
+
+/** The regions that are read out: under Branch and From, and in the Setup row. */
 const regions = () => within(screen.getByTestId("mission-rows")).getAllByRole("status");
-const fromStatus = () => regions()[0];
+const branchStatus = () => regions()[0];
+const fromStatus = () => regions()[1];
 const setupStatus = () => regions()[regions().length - 1];
 
 const setupRow = () => screen.getByRole("button", { name: /^Setup:/ });
@@ -109,7 +112,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   vi.mocked(ipcModule.ipc.freshestBranch).mockImplementation(async (_path, [branch], commit) => ({ branch, hasCommit: commit ? true : null }));
-  vi.mocked(ipcModule.ipc.pullRequestState).mockResolvedValue("open");
   for (const k of Object.keys(mockOpenPrs)) delete mockOpenPrs[k];
   useCompanionPrefs.setState({ setupScriptByProject: {} });
   vi.mocked(ipcModule.ipc.conductorSetupScript).mockResolvedValue(null);
@@ -425,7 +427,7 @@ describe("MissionCreator", () => {
 
     it("a review from a PR is based on the PR's head, on a branch of its own", async () => {
       vi.mocked(ipcModule.ipc.listPrs).mockResolvedValue([{ number: 42, title: "Keep the return path", headRefName: "feat/return-path", author: null }]);
-      vi.mocked(ipcModule.ipc.ensurePrBranch).mockImplementation(async (_path, _number, head) => head);
+      vi.mocked(ipcModule.ipc.ensurePrBranch).mockImplementation(async (_path, _number, head) => picked(head));
       const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
       vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
       const onCreated = vi.fn();
@@ -438,7 +440,7 @@ describe("MissionCreator", () => {
       beginMission();
       await waitFor(() => expect(onCreated).toHaveBeenCalled());
       const call = mockCreate.mock.calls[0];
-      expect(vi.mocked(ipcModule.ipc.ensurePrBranch)).toHaveBeenCalledWith("/home/user/proj", 42, "feat/return-path");
+      expect(vi.mocked(ipcModule.ipc.ensurePrBranch)).toHaveBeenCalledWith("/home/user/proj", 42, "feat/return-path", null, false);
       expect([call[3], call[4], call[5], call[7], call[8]]).toEqual(["Keep the return path", "keep-return-path", "feat/return-path", "review", "pr"]);
     });
   });
@@ -516,7 +518,7 @@ describe("MissionCreator", () => {
 
     describe("with no branch for the ticket", () => {
       const none = "No branch named for ENG-42 here, so it starts from main.";
-      const pr = (branch: string, number: number, head = "abc123") => ({ branch, head, pr: { number, title: "Keep the return path" } });
+      const pr = (branch: string, number: number, head = "abc123") => ({ branch, head, pr: { number, title: "Keep the return path", url: `https://github.com/sample/shop/pull/${number}` } });
       beforeEach(() => {
         vi.mocked(ipcModule.ipc.listBranches).mockResolvedValue({ local: ["main", "feat/ENG-4-x"], remote: ["origin/dev"] });
       });
@@ -548,7 +550,7 @@ describe("MissionCreator", () => {
         openOnTest();
         await waitFor(() => expect(fromStatus()).toHaveTextContent("ENG-42's branch isn't fetched, so it starts from main."));
         // Nothing was asked of the network for it.
-        for (const asks of [ipcModule.ipc.listPrs, ipcModule.ipc.ensurePrBranch, ipcModule.ipc.pullRequestState]) expect(asks).not.toHaveBeenCalled();
+        for (const asks of [ipcModule.ipc.listPrs, ipcModule.ipc.ensurePrBranch]) expect(asks).not.toHaveBeenCalled();
         const pick = within(fromStatus()).getByRole("button", { name: "Pick PR #42" });
         pick.focus();
         fireEvent.click(pick);
@@ -556,7 +558,7 @@ describe("MissionCreator", () => {
         expect(screen.getByTestId("mission-sheet")).toHaveFocus();
         expect(await screen.findByText(/^PR #42/)).toBeInTheDocument();
         expect(ipcModule.ipc.listPrs).not.toHaveBeenCalled();
-        expect(ipcModule.ipc.ensurePrBranch).toHaveBeenCalledWith("/home/user/proj", 42, "eng-42-sign-in");
+        expect(ipcModule.ipc.ensurePrBranch).toHaveBeenCalledWith("/home/user/proj", 42, "eng-42-sign-in", "https://github.com/sample/shop/pull/42", true);
         expect(fromStatus()).toBeEmptyDOMElement();
         expect(screen.getByRole("textbox", { name: "Task" })).toHaveValue(ticket.summary);
         fireEvent.click(begin());
@@ -564,25 +566,36 @@ describe("MissionCreator", () => {
         expect([mockCreate.mock.calls[0][4], mockCreate.mock.calls[0][5], mockCreate.mock.calls[0][8]]).toEqual(["test/ENG-42", "eng-42-sign-in", "pr"]);
       });
 
-      it("a pull request that is gone says so, and is fetched when GitHub can't be asked", async () => {
+      it("a pull request that is gone says so", async () => {
         mockOpenPrs["proj-1"] = [pr("ENG-42-sign-in", 42)];
         for (const [state, says] of [
           ["merged", "PR #42 is merged now, so it still starts from main."],
           ["closed", "PR #42 is closed now, so it still starts from main."],
           ["missing", "PR #42 isn't there any more, so it still starts from main."],
         ] as const) {
-          vi.mocked(ipcModule.ipc.pullRequestState).mockResolvedValue(state);
+          vi.mocked(ipcModule.ipc.ensurePrBranch).mockResolvedValue({ state, branch: null });
           openOnTest();
           fireEvent.click(await screen.findByRole("button", { name: "Pick PR #42" }));
           await waitFor(() => expect(fromStatus()).toHaveTextContent(says));
           expect(screen.queryByRole("button", { name: "Pick PR #42" })).toBeNull();
-          expect(ipcModule.ipc.ensurePrBranch).not.toHaveBeenCalled();
           cleanup();
         }
-        vi.mocked(ipcModule.ipc.pullRequestState).mockRejectedValue(new Error("GitHub CLI not available"));
+      });
+
+      it("one that can't be fetched keeps its button, and is asked for the same way again", async () => {
+        mockOpenPrs["proj-1"] = [pr("ENG-42-sign-in", 42)];
+        vi.mocked(ipcModule.ipc.ensurePrBranch).mockRejectedValueOnce("other: Git said: no route to host").mockResolvedValue(picked("ENG-42-sign-in"));
         openOnTest();
         fireEvent.click(await screen.findByRole("button", { name: "Pick PR #42" }));
-        await waitFor(() => expect(ipcModule.ipc.ensurePrBranch).toHaveBeenCalledTimes(1));
+        expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't fetch PR #42, so it still starts from main.");
+        expect(screen.getByText("Git said: no route to host")).toBeInTheDocument();
+        // One way to try again, not one per line.
+        fireEvent.click(screen.getByRole("button", { name: "Pick PR #42" }));
+        expect(screen.getByTestId("mission-sheet")).toHaveFocus();
+        await screen.findByText(/^PR #42/);
+        const calls = vi.mocked(ipcModule.ipc.ensurePrBranch).mock.calls;
+        expect(calls).toHaveLength(2);
+        expect(calls[1]).toEqual(calls[0]);
       });
 
       it("says nothing for a branch that is reused as it is, or for another purpose", async () => {
@@ -667,7 +680,7 @@ describe("MissionCreator", () => {
 
       it("of the ticket's branch here and on the remote, starts from the one that is ahead", async () => {
         list(["main", "ENG-42-sign-in"], ["origin/ENG-42-sign-in", "origin/ENG-42-other"]);
-        vi.mocked(ipcModule.ipc.freshestBranch).mockResolvedValue({ branch: "origin/ENG-42-sign-in", hasCommit: null });
+        vi.mocked(ipcModule.ipc.freshestBranch).mockResolvedValue({ branch: "origin/ENG-42-sign-in", hasCommit: null, apart: null });
         openOnTest();
         await screen.findByTitle(/^Base branch: origin\/ENG-42-sign-in/);
         expect(ipcModule.ipc.freshestBranch).toHaveBeenCalledWith("/home/user/proj", ["ENG-42-sign-in", "origin/ENG-42-sign-in"], null);
@@ -678,18 +691,87 @@ describe("MissionCreator", () => {
         await screen.findByTitle(/^Base branch: ENG-42-sign-in/);
       });
 
+      describe("the ticket's branch here and the remote's have diverged", () => {
+        const diverged = "ENG-42-sign-in has diverged from the remote's.";
+        const apart = (here: boolean | null, there: boolean | null) =>
+          vi.mocked(ipcModule.ipc.freshestBranch).mockResolvedValue({
+            branch: "ENG-42-sign-in",
+            hasCommit: here,
+            apart: { branch: "origin/ENG-42-sign-in", hasCommit: there },
+          });
+        beforeEach(() => list(["main", "ENG-42-sign-in"], ["origin/ENG-42-sign-in"]));
+
+        it("one line says so, and the remote's is a click away", async () => {
+          apart(null, null);
+          const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
+          vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+          openOnTest();
+          await waitFor(() => expect(fromStatus()).toHaveTextContent(diverged));
+          expect(screen.getByTitle(/^Base branch: ENG-42-sign-in/)).toBeInTheDocument();
+          const pick = screen.getByRole("button", { name: "Pick the remote's" });
+          expect(pick).toHaveAttribute("title", "Start from origin/ENG-42-sign-in");
+          pick.focus();
+          fireEvent.click(pick);
+          expect(screen.getByTestId("mission-sheet")).toHaveFocus();
+          expect(screen.getByTitle(/^Base branch: origin\/ENG-42-sign-in/)).toBeInTheDocument();
+          expect(fromStatus()).toBeEmptyDOMElement();
+          expect(ipcModule.ipc.ensurePrBranch).not.toHaveBeenCalled();
+          fireEvent.click(begin());
+          await waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1));
+          expect([mockCreate.mock.calls[0][4], mockCreate.mock.calls[0][5]]).toEqual(["test/ENG-42", "origin/ENG-42-sign-in"]);
+        });
+
+        it("a pull request with commits neither has is what the line names", async () => {
+          mockOpenPrs["proj-1"] = [{ branch: "ENG-42-sign-in", head: "fixed00", pr: { number: 42, title: "Sample" } }];
+          for (const [here, there, says] of [
+            [false, true, diverged],
+            [true, false, diverged],
+            [false, false, "ENG-42-sign-in is missing commits of PR #42."],
+          ] as const) {
+            apart(here, there);
+            openOnTest();
+            await waitFor(() => expect(fromStatus()).toHaveTextContent(says));
+            expect(within(fromStatus()).getAllByRole("button")).toHaveLength(1);
+            cleanup();
+          }
+        });
+
+        it("a Begin that waited for the branches is held once for it", async () => {
+          apart(null, null);
+          let read!: () => void;
+          vi.mocked(ipcModule.ipc.listBranches).mockReturnValue(
+            new Promise((r) => (read = () => r({ local: ["main", "ENG-42-sign-in"], remote: ["origin/ENG-42-sign-in"] }))),
+          );
+          const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
+          vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
+          openOnTest();
+          fireEvent.click(begin());
+          await act(async () => read());
+          await waitFor(() => expect(fromStatus()).toHaveTextContent(diverged));
+          expect(mockCreate).not.toHaveBeenCalled();
+          await aMomentLater();
+          fireEvent.click(begin());
+          await waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1));
+        });
+      });
+
       it("says when an open pull request has commits the branch here doesn't, and starts from its head on a click", async () => {
         list(["main", "ENG-42-sign-in"], []);
         mockOpenPrs["proj-1"] = [{ branch: "ENG-42-sign-in", head: "fixed00", pr: { number: 42, title: "Sample" } }];
-        vi.mocked(ipcModule.ipc.freshestBranch).mockResolvedValue({ branch: "ENG-42-sign-in", hasCommit: false });
-        vi.mocked(ipcModule.ipc.ensurePrBranch).mockResolvedValue("origin/ENG-42-sign-in");
+        vi.mocked(ipcModule.ipc.freshestBranch).mockResolvedValue({ branch: "ENG-42-sign-in", hasCommit: false, apart: null });
+        vi.mocked(ipcModule.ipc.ensurePrBranch).mockResolvedValue(picked("origin/ENG-42-sign-in"));
         const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
         vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
         openOnTest();
         await waitFor(() => expect(fromStatus()).toHaveTextContent("ENG-42-sign-in is missing commits of PR #42."));
         expect(ipcModule.ipc.freshestBranch).toHaveBeenCalledWith("/home/user/proj", ["ENG-42-sign-in"], "fixed00");
         fireEvent.click(screen.getByRole("button", { name: "Pick PR #42" }));
-        await screen.findByTitle(/^Base branch: origin\/ENG-42-sign-in/);
+        const from = await screen.findByTitle(/^Base branch: origin\/ENG-42-sign-in/);
+        // In the menu it is with the remote's.
+        fireEvent.click(from);
+        const listed = screen.getByRole("menuitem", { name: "origin/ENG-42-sign-in" });
+        expect(screen.getByText("REMOTE").compareDocumentPosition(listed)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        fireEvent.click(from);
         // Cleared, it still starts from the newest code of the ticket.
         fireEvent.click(screen.getByTitle("Clear pull request base"));
         expect(screen.getByTitle(/^Base branch: origin\/ENG-42-sign-in/)).toBeInTheDocument();
@@ -786,7 +868,7 @@ describe("MissionCreator", () => {
 
     it("starts from a pull request's head instead, when one is picked", async () => {
       vi.mocked(ipcModule.ipc.listPrs).mockResolvedValue([{ number: 42, title: "Keep the return path", headRefName: "feat/return-path", author: null }]);
-      vi.mocked(ipcModule.ipc.ensurePrBranch).mockImplementation(async (_path, _number, head) => head);
+      vi.mocked(ipcModule.ipc.ensurePrBranch).mockImplementation(async (_path, _number, head) => picked(head));
       const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
       vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
       const onCreated = vi.fn();
@@ -1030,7 +1112,7 @@ describe("MissionCreator", () => {
       const branchInput = screen.getByTitle(BRANCH_TITLE);
       expect(screen.queryByText(/Branch exists/)).toBeNull();
       fireEvent.change(branchInput, { target: { value: "main" } });
-      expect(screen.getByText("Branch exists — the workspace will reuse it")).toBeInTheDocument();
+      await waitFor(() => expect(branchStatus()).toHaveTextContent("Branch exists — the workspace will reuse it"));
       // It gets no branch or folder of its own then, and the sheet doesn't say so.
       expect(screen.getByText("The rest is filled in.")).toBeInTheDocument();
       fireEvent.change(branchInput, { target: { value: "fresh-branch" } });
@@ -1057,13 +1139,13 @@ describe("MissionCreator", () => {
     const PR_BUTTON = "Start from a pull request";
     const CHIP_CLEAR = "Clear pull request base";
     const mockPrs = [
-      { number: 42, title: "Add dark mode everywhere", headRefName: "feat/dark-mode", author: "octocat" },
+      { number: 42, title: "Add dark mode everywhere", headRefName: "feat/dark-mode", author: "octocat", url: "https://github.com/sample/shop/pull/42" },
       { number: 7, title: "Fix checkout bug", headRefName: "fix/checkout", author: null },
     ];
 
     beforeEach(() => {
       vi.mocked(ipcModule.ipc.listPrs).mockResolvedValue(mockPrs);
-      vi.mocked(ipcModule.ipc.ensurePrBranch).mockImplementation(async (_path, _number, head) => head);
+      vi.mocked(ipcModule.ipc.ensurePrBranch).mockImplementation(async (_path, _number, head) => picked(head));
     });
 
     it("opens a menu listing PRs with number, title, and author", async () => {
@@ -1089,7 +1171,7 @@ describe("MissionCreator", () => {
       fireEvent.click(screen.getByTitle(PR_BUTTON));
       fireEvent.click(await screen.findByRole("menuitem", { name: /#42/ }));
       await waitFor(() => {
-        expect(vi.mocked(ipcModule.ipc.ensurePrBranch)).toHaveBeenCalledWith("/home/user/proj", 42, "feat/dark-mode");
+        expect(vi.mocked(ipcModule.ipc.ensurePrBranch)).toHaveBeenCalledWith("/home/user/proj", 42, "feat/dark-mode", "https://github.com/sample/shop/pull/42", false);
       });
       const taskInput = screen.getByPlaceholderText(TASK_PLACEHOLDER) as HTMLInputElement;
       expect(taskInput.value).toBe("Add dark mode everywhere");
@@ -1147,7 +1229,7 @@ describe("MissionCreator", () => {
       for (const fails of [false, true]) {
         let settle!: () => void;
         vi.mocked(ipcModule.ipc.ensurePrBranch).mockReturnValue(
-          new Promise((resolve, reject) => (settle = () => (fails ? reject(new Error("network down")) : resolve("feat/dark-mode")))),
+          new Promise((resolve, reject) => (settle = () => (fails ? reject(new Error("network down")) : resolve(picked("feat/dark-mode"))))),
         );
         const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
         vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
@@ -1161,7 +1243,7 @@ describe("MissionCreator", () => {
         expect(mockCreate).not.toHaveBeenCalled();
         await act(async () => settle());
         if (fails) {
-          expect(await screen.findByText(/Could not fetch the pull request branch/)).toBeInTheDocument();
+          expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't fetch PR #42, so it still starts from main.");
           expect(screen.getByRole("button", { name: /^Begin the mission/ })).toBeInTheDocument();
           expect(mockCreate).not.toHaveBeenCalled();
         } else {
@@ -1189,16 +1271,23 @@ describe("MissionCreator", () => {
       expect(await screen.findByText("No open pull requests")).toBeInTheDocument();
     });
 
-    it("a failed head fetch surfaces a quiet error and leaves base and chip untouched", async () => {
-      vi.mocked(ipcModule.ipc.ensurePrBranch).mockRejectedValue(new Error("network down"));
+    it("a head that can't be fetched is said in plain words, with why below and the way to try again beside it", async () => {
+      vi.mocked(ipcModule.ipc.ensurePrBranch).mockRejectedValueOnce("other: Git said: network down").mockResolvedValue(picked("feat/dark-mode"));
       render(<MissionCreator projectId="proj-1" projectPath="/home/user/proj" onCreated={vi.fn()} onCancel={vi.fn()} initialTask="Add dark mode" />);
       await gotoTask();
       await screen.findByTitle(/^Base branch: main/);
       fireEvent.click(screen.getByTitle(PR_BUTTON));
       fireEvent.click(await screen.findByRole("menuitem", { name: /#42/ }));
-      await screen.findByText(/Could not fetch the pull request branch/);
+      const said = await screen.findByRole("alert");
+      expect(said).toHaveTextContent(/^Couldn't fetch PR #42, so it still starts from main\.$/);
+      expect(screen.getByText("Git said: network down")).toHaveClass("octo-selectable");
       expect(screen.queryByText(/^PR #42/)).toBeNull();
       expect(screen.getByTitle(/^Base branch: main/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Pick PR #42" }));
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(await screen.findByText(/^PR #42/)).toBeInTheDocument();
+      expect(screen.getByTitle(/^Base branch: feat\/dark-mode/)).toBeInTheDocument();
+      expect(vi.mocked(ipcModule.ipc.listPrs)).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -1703,10 +1792,39 @@ describe("MissionCreator · the sheet (#1352)", () => {
       expect(mockCreate).not.toHaveBeenCalled();
     });
 
+    it("is held once when the branch that was typed turns out to exist, with the line in view", async () => {
+      const proto = Element.prototype as unknown as { scrollIntoView?: unknown };
+      const original = proto.scrollIntoView;
+      const seen: Element[] = [];
+      proto.scrollIntoView = function (this: Element) {
+        seen.push(this);
+      };
+      try {
+        const { mockCreate, arrive } = await slowBranches();
+        fireEvent.change(screen.getByRole("textbox", { name: "Branch name" }), { target: { value: "release/1.0" } });
+        fireEvent.click(begin());
+        waits();
+        await arrive();
+        await waitFor(() => expect(branchStatus()).toHaveTextContent("Branch exists — the workspace will reuse it"));
+        await waitFor(() => expect(seen).toEqual([branchStatus()]));
+        const cta = screen.getByRole("button", { name: /^Begin the mission/ });
+        expect(cta).toHaveAttribute("title", "Read the line under Branch first");
+        fireEvent.click(cta);
+        expect(mockCreate).not.toHaveBeenCalled();
+        await aMomentLater();
+        fireEvent.click(cta);
+        await waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1));
+        expect(mockCreate.mock.calls[0][4]).toBe("release/1.0");
+      } finally {
+        if (original) proto.scrollIntoView = original;
+        else delete proto.scrollIntoView;
+      }
+    });
+
     it("a pull request's head that arrives after Back begins nothing", async () => {
       let fetched!: () => void;
       vi.mocked(ipcModule.ipc.listPrs).mockResolvedValue([{ number: 42, title: "Sample", headRefName: "feat/sample", author: null }]);
-      vi.mocked(ipcModule.ipc.ensurePrBranch).mockReturnValue(new Promise((r) => (fetched = () => r("feat/sample"))));
+      vi.mocked(ipcModule.ipc.ensurePrBranch).mockReturnValue(new Promise((r) => (fetched = () => r(picked("feat/sample")))));
       const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
       vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
       open();
@@ -1765,7 +1883,7 @@ describe("MissionCreator · the sheet (#1352)", () => {
     it("is taken back by choosing another base, which drops the pull request being fetched", async () => {
       let fetched!: () => void;
       vi.mocked(ipcModule.ipc.listPrs).mockResolvedValue([{ number: 42, title: "Sample", headRefName: "feat/sample", author: null }]);
-      vi.mocked(ipcModule.ipc.ensurePrBranch).mockReturnValue(new Promise((r) => (fetched = () => r("feat/sample"))));
+      vi.mocked(ipcModule.ipc.ensurePrBranch).mockReturnValue(new Promise((r) => (fetched = () => r(picked("feat/sample")))));
       const mockCreate = vi.fn().mockResolvedValue(mockWorkspace);
       vi.mocked(useWorkspaceStore).mockReturnValue(mockCreate);
       open();

@@ -694,12 +694,12 @@ fn kill_group(_pid: i32) {}
 /// Registers a `setsid` child's process group in `LIVE_GROUPS` and kills the
 /// group when dropped still armed. `disarm` once the child is reaped, so a
 /// recycled pid is never signalled.
-struct GroupGuard {
+pub(crate) struct GroupGuard {
     pid: Option<i32>,
 }
 
 impl GroupGuard {
-    fn new(pid: Option<u32>) -> Self {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
         let pid = pid.map(|p| p as i32);
         if let Some(p) = pid {
             LIVE_GROUPS.lock().unwrap_or_else(|e| e.into_inner()).push(p);
@@ -716,7 +716,7 @@ impl GroupGuard {
         Some(pid)
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.release();
     }
 }

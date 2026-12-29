@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -24,7 +24,7 @@ import type { OptionItem } from "./controls/OptionList";
 import { Selector } from "./controls/Selector";
 import { Switch } from "./controls/Switch";
 import { factTriggerClass } from "./genesis/Fact";
-import type { BranchPr, PrInfo, ShareSpec } from "../lib/types";
+import type { BranchPr, PickedPr, PrInfo, ShareSpec } from "../lib/types";
 import { FadeSwap } from "./primitives/FadeSwap";
 import { Reveal } from "./primitives/Reveal";
 import { useWorkspaceStore } from "../stores/workspaceStore";
@@ -125,6 +125,13 @@ const EXEC_OPTIONS: OptionItem<ExecIsolation>[] = [
   { value: "none", label: "this Mac", help: "The agent runs with your normal permissions. The default." },
 ];
 
+interface TicketsBranch {
+  branch: string | null;
+  pr: BranchPr | null;
+  stale: boolean;
+  apart: string | null;
+}
+
 /** How long Begin does nothing once something that took it back is on screen:
  *  longer than a double click. */
 const READ_MOMENT_MS = 1000;
@@ -169,11 +176,13 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   const [fromPr, setFromPr] = useState<{ pr: PrInfo; head: string } | null>(null);
   /** The pull request whose head is being fetched. */
   const [fetchingPr, setFetchingPr] = useState<PrInfo | null>(null);
-  const [prError, setPrError] = useState<string | null>(null);
+  /** The pull request that couldn't be fetched, to try again, and why. */
+  const [prError, setPrError] = useState<{ pr: PrInfo; asLastRead: boolean; why: string } | null>(null);
   /** The linked ticket's branch on this Mac, and the open pull request that
-   *  has it or newer commits, as the rail's last read left them. `stale`: the
-   *  branch here is missing commits of that pull request. */
-  const [ticketsBranch, setTicketsBranch] = useState<{ branch: string | null; pr: BranchPr | null; stale: boolean }>({ branch: null, pr: null, stale: false });
+   *  has it or newer commits, as the rail's last read left them. `stale`:
+   *  what is here is missing commits of that pull request. `apart`: the
+   *  remote's copy, when each has commits the other doesn't. */
+  const [ticketsBranch, setTicketsBranch] = useState<TicketsBranch>({ branch: null, pr: null, stale: false, apart: null });
   /** That pull request turned out not to be open any more. */
   const [gonePr, setGonePr] = useState<string | null>(null);
   /** Execution isolation — free security: sandbox confines the agent's writes. */
@@ -193,18 +202,18 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
    *  a Begin of its own: the repo's setup script, or a pull request that
    *  couldn't be fetched. */
   const heldRef = useRef<"script" | "pr" | null>(null);
-  /** Begin was pressed before the branches were read, so a line under From
-   *  that comes with them is news. */
+  /** Begin was pressed before the branches were read, so a line under Branch
+   *  or From that comes with them is news. */
   const pressedUnreadRef = useRef(false);
   /** Begin was held for the repo's script, which then takes the focus. */
   const [heldForScript, setHeldForScript] = useState(false);
   /** Begin does nothing, and looks it, from when the repo's script comes in
    *  until it is on screen (`unshown`), and for a moment after it or a line
-   *  under From takes a Begin back, so the second press of a double click
-   *  never passes what it has just said. */
-  const [settling, setSettling] = useState<"unshown" | "script" | "note" | null>(null);
+   *  under Branch or From takes a Begin back, so the second press of a double
+   *  click never passes what it has just said. */
+  const [settling, setSettling] = useState<"unshown" | "script" | "Branch" | "From" | null>(null);
   useEffect(() => {
-    if (settling !== "script" && settling !== "note") return;
+    if (settling === "unshown" || settling === null) return;
     const id = setTimeout(() => setSettling(null), READ_MOMENT_MS);
     return () => clearTimeout(id);
   }, [settling]);
@@ -273,32 +282,31 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     setPrError(null);
     setGonePr(null);
     setFetchingPr(pr);
-    let head: string;
+    let picked: PickedPr;
     try {
       // The rail's last read may be old: a pull request that was open then is
-      // asked for again. One GitHub can't be asked about is fetched anyway.
-      const state = asLastRead ? await ipc.pullRequestState(projectPath, pr.number).catch(() => "open" as const) : "open";
-      if (fetch !== prFetchRef.current) return;
-      if (state !== "open") {
-        setFetchingPr(null);
-        setGonePr(state === "missing" ? `PR #${pr.number} isn't there any more` : `PR #${pr.number} is ${state} now`);
-        heldRef.current = "pr";
-        return;
-      }
-      head = await ipc.ensurePrBranch(projectPath, pr.number, pr.headRefName);
+      // asked for again.
+      picked = await ipc.ensurePrBranch(projectPath, pr.number, pr.headRefName, pr.url ?? null, asLastRead);
     } catch (e) {
       if (fetch !== prFetchRef.current) return;
       setFetchingPr(null);
-      setPrError(String(e));
+      setPrError({ pr, asLastRead, why: errorText(e) });
       heldRef.current = "pr";
       return;
     }
     if (fetch !== prFetchRef.current) return;
     setFetchingPr(null);
+    const { state, branch: head } = picked;
+    if (head === null) {
+      setGonePr(state === "missing" ? `PR #${pr.number} isn't there any more` : `PR #${pr.number} is ${state} now`);
+      heldRef.current = "pr";
+      return;
+    }
     // The branch is here now — offer it in the picker too.
     const add = (cur: string[]) => (cur.includes(head) ? cur : [...cur, head]);
-    (head.startsWith("origin/") ? setRemoteBranches : setBranches)(add);
-    if (pr.number === ticketsBranch.pr?.pr.number) setTicketsBranch({ branch: head, pr: null, stale: false });
+    const onRemote = head !== pr.headRefName && head.endsWith(`/${pr.headRefName}`);
+    (onRemote ? setRemoteBranches : setBranches)(add);
+    if (pr.number === ticketsBranch.pr?.pr.number) setTicketsBranch({ branch: head, pr: null, stale: false, apart: null });
     setTask((cur) => (cur.trim() ? cur : pr.title));
     setFromPr({ pr, head });
   }
@@ -328,17 +336,21 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
 
   /** The branch a ticket's work is on, from what this Mac already has: where
    *  it is both here and on the remote, the one with the other's commits and
-   *  more. Nothing is asked of the network. */
-  async function readTicketsBranch(key: string, local: string[], remote: string[]) {
+   *  more, or the one here when each has its own. Nothing is asked of the
+   *  network. */
+  async function readTicketsBranch(key: string, local: string[], remote: string[]): Promise<TicketsBranch> {
     const prs = useWorkspaceStore.getState().openPrsByProject[projectId] ?? [];
     const branch = ticketBranch(local, remote, key);
     const wanted = branch ? headName(branch, local) : ticketBranch(prs.map((p) => p.branch), [], key);
     const pr = prs.find((p) => p.branch === wanted) ?? null;
-    if (!branch) return { branch, pr, stale: false };
+    const asIs = { branch, pr, stale: false, apart: null };
+    if (!branch) return asIs;
     const copies = remoteCopies(branch, local, remote);
-    if (copies.length === 0 && !pr?.head) return { branch, pr, stale: false };
+    if (copies.length === 0 && !pr?.head) return asIs;
     const fresh = await ipc.freshestBranch(projectPath, [branch, ...copies], pr?.head ?? null).catch(() => null);
-    return { branch: fresh?.branch ?? branch, pr, stale: fresh?.hasCommit === false };
+    if (!fresh) return asIs;
+    const stale = fresh.hasCommit === false && !fresh.apart?.hasCommit;
+    return { branch: fresh.branch, pr, stale, apart: fresh.apart?.branch ?? null };
   }
 
   // Where the new branch starts: a pull request's head, else what the person
@@ -410,17 +422,26 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   }
 
   // What a tester wouldn't expect of where it starts, in one line under From.
-  // `pick`: the pull request that settles it, a click away.
-  const fromNote: { text: string; pick?: BranchPr } | null = (() => {
+  // `pick`: what settles it, a click away. The button goes away with the
+  // click: the sheet keeps the focus, where Return begins.
+  const fromNote: { text: string; pick?: PickAction } | null = (() => {
     if (branchesRead === "failed") return { text: `Couldn't read this repo's branches. If ${branch} exists, the mission reuses it.` };
     if (!testing || branchesRead !== "read" || fromPr || pickedBase || branchCollides || base === null) return null;
-    const pick = ticketsBranch.pr ?? undefined;
     if (gonePr) return { text: `${gonePr}, so it still starts from ${base}.` };
-    if (testBase) return ticketsBranch.stale && pick ? { text: `${testBase} is missing commits of PR #${pick.pr.number}.`, pick } : null;
+    const { pr: named, stale, apart } = ticketsBranch;
+    const pick = named ? { label: `Pick PR #${named.pr.number}`, run: () => pickNamedPr(named) } : undefined;
+    if (testBase && stale && named) return { text: `${testBase} is missing commits of PR #${named.pr.number}.`, pick };
+    if (testBase && apart)
+      return {
+        text: `${testBase} has diverged from the remote's.`,
+        pick: { label: "Pick the remote's", title: `Start from ${apart}`, run: () => pickBase(apart) },
+      };
+    if (testBase) return null;
     if (pick) return { text: `${testing}'s branch isn't fetched, so it starts from ${base}.`, pick };
     return { text: `No branch named for ${testing} here, so it starts from ${base}.` };
   })();
   const fromNoteRef = useRef<HTMLDivElement>(null);
+  const branchNoteRef = useRef<HTMLDivElement>(null);
   // Testing again: the last test keeps its branch and folder, and this one's
   // name, on the row above, is the next.
   const again = testing && branchOverride === null && branch !== suggested ? Number(branch.slice(suggested.length + 1)) : 0;
@@ -555,7 +576,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   createRef.current = handleCreate;
   useEffect(() => {
     if (!waiting) return;
-    const news = pressedUnreadRef.current && fromNote !== null;
+    const news = pressedUnreadRef.current && (branchCollides || fromNote !== null);
     if (heldRef.current || news) {
       pressedUnreadRef.current = false;
       setWaiting(false);
@@ -563,21 +584,29 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
         setHeldForScript(true);
         return;
       }
-      setSettling("note");
-      requestAnimationFrame(() => fromNoteRef.current?.scrollIntoView?.({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" }));
+      const [row, note] = news && branchCollides ? (["Branch", branchNoteRef] as const) : (["From", fromNoteRef] as const);
+      setSettling(row);
+      requestAnimationFrame(() => note.current?.scrollIntoView?.({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" }));
       return;
     }
     if (!ready) return;
     setWaiting(false);
     void createRef.current();
-  }, [waiting, ready, conductorScript, prError, gonePr, fromNote?.text]);
+  }, [waiting, ready, conductorScript, prError, gonePr, branchCollides, fromNote?.text]);
 
-  /** The pull request the line under From names. Its button goes away with the
-   *  click: the sheet keeps the focus, where Return begins. */
+  /** The pull request the line under From names. */
   function pickNamedPr({ branch: headRefName, pr }: BranchPr) {
-    sheetRef.current?.focus({ preventScroll: true });
-    void handlePickPr({ number: pr.number, title: pr.title, headRefName, author: null }, true);
+    void handlePickPr({ number: pr.number, title: pr.title, headRefName, author: null, url: pr.url }, true);
   }
+
+  const pickBase = edit((b: string) => {
+    prFetchRef.current++;
+    setFetchingPr(null);
+    setPrError(null);
+    setGonePr(null);
+    setPickedBase(b);
+    setFromPr(null);
+  });
 
   // Return begins the mission from the Task and Branch fields, or with no
   // control focused; ⌘↵ from anywhere on the step, the setup script included.
@@ -722,11 +751,14 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                   <Row
                     label="Branch"
                     below={
-                      branchCollides ? (
-                        <p className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>Branch exists — the workspace will reuse it</p>
-                      ) : (
-                        lastTest && <p className={`octo-rise-in ${ROW_NOTE} text-octo-mute`}>The last test stays on {lastTest}, as it was.</p>
-                      )
+                      <>
+                        <SaidNote ref={branchNoteRef} className="text-octo-rouge">
+                          {branchCollides && "Branch exists — the workspace will reuse it"}
+                        </SaidNote>
+                        {lastTest && !branchCollides && (
+                          <p className={`octo-rise-in ${ROW_NOTE} text-octo-mute`}>The last test stays on {lastTest}, as it was.</p>
+                        )}
+                      </>
                     }
                   >
                     <label className="group/branch flex min-w-0 cursor-text items-center">
@@ -759,19 +791,22 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                     below={
                       <>
                         {prError && (
-                          <p role="alert" className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>
-                            Could not fetch the pull request branch: {prError}
-                          </p>
+                          <div className={`octo-rise-in ${ROW_NOTE}`}>
+                            <div className="flex flex-wrap items-center gap-x-4">
+                              <span role="alert" className="text-octo-rouge">
+                                Couldn't fetch PR #{prError.pr.number}
+                                {base !== null && `, so it still starts from ${base}`}.
+                              </span>
+                              <PickButton label={`Pick PR #${prError.pr.number}`} run={() => void handlePickPr(prError.pr, prError.asLastRead)} sheet={sheetRef} />
+                            </div>
+                            <p className="octo-selectable m-0 select-text text-octo-mute [overflow-wrap:anywhere]">{prError.why}</p>
+                          </div>
                         )}
                         <SaidNote ref={fromNoteRef} className="text-octo-mute">
                           {fromNote && !prError && (
-                            <span className="flex flex-wrap items-center gap-x-1.5">
+                            <span className="flex flex-wrap items-center gap-x-4">
                               {fromNote.text}
-                              {fromNote.pick && !fetchingPr && (
-                                <Button variant="quiet" size="sm" className="-my-1" onClick={() => pickNamedPr(fromNote.pick!)}>
-                                  Pick PR #{fromNote.pick.pr.number}
-                                </Button>
-                              )}
+                              {fromNote.pick && !fetchingPr && <PickButton {...fromNote.pick} sheet={sheetRef} />}
                             </span>
                           )}
                         </SaidNote>
@@ -783,14 +818,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                       branches={branches}
                       remoteBranches={remoteBranches}
                       value={base}
-                      onSelect={edit((b: string) => {
-                        prFetchRef.current++;
-                        setFetchingPr(null);
-                        setPrError(null);
-                        setGonePr(null);
-                        setPickedBase(b);
-                        setFromPr(null);
-                      })}
+                      onSelect={pickBase}
                     />
                     {fromPr ? (
                       <span className="octo-rise-in inline-flex items-center gap-1 rounded-control bg-octo-panel-2 py-[2px] pl-[7px] pr-0.5 font-mono text-[11px] text-octo-sage">
@@ -883,8 +911,8 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                     ? "Beginning the mission…"
                     : !taskValid
                       ? "Name the task first"
-                      : settling === "note"
-                        ? "Read the line under From first"
+                      : settling === "Branch" || settling === "From"
+                        ? `Read the line under ${settling} first`
                         : settling
                           ? "Read the setup script first"
                           : null
@@ -934,6 +962,31 @@ function SaidNote({ children, className, ref }: { children: ReactNode; className
     <div ref={ref} role="status" className={`scroll-mb-3 pl-[73px] text-[12px] leading-[1.5] ${className}`}>
       {speaks && children && <div className="octo-rise-in pb-2">{children}</div>}
     </div>
+  );
+}
+
+interface PickAction {
+  label: string;
+  title?: string;
+  run: () => void;
+}
+
+/** A line's own way to change where the mission starts, beside its words. It
+ *  goes away with the click: the sheet takes the focus, where Return begins. */
+function PickButton({ label, title, run, sheet }: PickAction & { sheet: RefObject<HTMLElement | null> }) {
+  return (
+    <Button
+      variant="quiet"
+      size="sm"
+      className="-my-1 -ml-2.5"
+      title={title}
+      onClick={() => {
+        sheet.current?.focus({ preventScroll: true });
+        run();
+      }}
+    >
+      {label}
+    </Button>
   );
 }
 

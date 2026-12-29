@@ -906,6 +906,15 @@ export interface PrInfo {
   headRefName: string;
   /** Author login; null for deleted accounts or when gh omits it. */
   author: string | null;
+  /** Its page, which names the repository it is in. */
+  url?: string | null;
+}
+
+/** `ensure_pr_branch`'s answer: where the PR stands on GitHub, and the branch
+ *  that has its head; none when it isn't open. */
+export interface PickedPr {
+  state: "open" | "closed" | "merged" | "missing";
+  branch: string | null;
 }
 
 /** An open GitHub issue (the "Ship it" picker's source). */
@@ -945,6 +954,8 @@ export interface BranchPr {
 export interface FreshBranch {
   branch: string;
   hasCommit: boolean | null;
+  /** One of the others, when each has commits the other doesn't. */
+  apart?: { branch: string; hasCommit: boolean | null } | null;
 }
 
 /** A mission whose PR was merged at its worktree's HEAD, with a clean

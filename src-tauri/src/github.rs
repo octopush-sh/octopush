@@ -2,8 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{AppError, AppResult};
-
 /// The lifecycle state of a pull request, as understood by Octopush.
 ///
 /// GitHub's REST API returns two fields — `state` ("open"/"closed") and
@@ -313,9 +311,11 @@ pub struct PrInfo {
     /// The author's login. `gh` nests it as `author.login`; bots or deleted
     /// accounts may omit it entirely.
     pub author: Option<String>,
+    /// Its page, which says the repository it is in.
+    pub url: Option<String>,
 }
 
-/// Parse the stdout of `gh pr list --json number,title,headRefName,author`.
+/// Parse the stdout of `gh pr list --json number,title,headRefName,author,url`.
 ///
 /// Rows missing `number` or `headRefName` are skipped (we can't fetch a PR
 /// head without both); non-JSON input (e.g. `gh` auth guidance printed to
@@ -331,29 +331,10 @@ pub fn pr_infos_from_json(raw: &str) -> Result<Vec<PrInfo>, String> {
                 title: v["title"].as_str().unwrap_or("").to_string(),
                 head_ref_name: v["headRefName"].as_str()?.to_string(),
                 author: v["author"]["login"].as_str().map(str::to_string),
+                url: v["url"].as_str().map(str::to_string),
             })
         })
         .collect())
-}
-
-/// The login-shell command that materialises a PR's head ref as a local
-/// branch: `git fetch origin pull/<n>/head:<headRefName>`. The refspec is
-/// single-quoted with `git_ops::quote_git_ref`, so the name must pass
-/// `git_ops::is_git_ref_arg` first; anything else is refused before a shell
-/// runs (without echoing the name, which came from GitHub).
-pub fn pr_fetch_command(number: u64, head_ref_name: &str) -> AppResult<String> {
-    if !crate::git_ops::is_git_ref_arg(head_ref_name) {
-        return Err(AppError::Other(format!(
-            "The head branch of PR #{number} isn't a valid branch name."
-        )));
-    }
-    Ok(git_fetch_command(&format!("pull/{number}/head:{head_ref_name}")))
-}
-
-/// `git fetch origin '<refspec>'`. A name in the refspec must have passed
-/// `git_ops::is_git_ref_arg`.
-pub fn git_fetch_command(refspec: &str) -> String {
-    format!("git fetch origin {} 2>&1", crate::git_ops::quote_git_ref(refspec))
 }
 
 pub fn pr_from_json(v: &serde_json::Value) -> Pr {

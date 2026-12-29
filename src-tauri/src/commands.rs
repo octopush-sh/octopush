@@ -8605,7 +8605,7 @@ pub(crate) fn parse_open_pr_list(values: &[serde_json::Value]) -> Vec<BranchPr> 
 #[tauri::command]
 pub async fn list_prs(path: String) -> AppResult<Vec<crate::github::PrInfo>> {
     let path = expand_tilde(&path);
-    let stdout = run_gh_in(&path, "gh pr list --json number,title,headRefName,author --limit 30").await?;
+    let stdout = run_gh_in(&path, "gh pr list --json number,title,headRefName,author,url --limit 30").await?;
     crate::github::pr_infos_from_json(&stdout)
         .map_err(|e| AppError::Other(format!("GitHub CLI returned unexpected output: {e}")))
 }
@@ -8800,64 +8800,18 @@ pub async fn create_pull_request_in(
     Ok(pr)
 }
 
-/// Fetch pull request `number`'s head as it is now, and return the branch that
-/// has it, for a mission to start from. With no local branch of its name, the
-/// head becomes one. One that is there may be an older read of the same pull
-/// request or somebody's work (a fork's pull request can come from its
-/// `main`), so it is never moved: it is returned when it has the head, else
-/// the remote's own branch is (`origin/<name>`), else, for a fork's, a branch
-/// named after the pull request (`pr/<n>`).
+/// Pick pull request `number` for a mission to start from: the branch that has
+/// its head as it is now ([`crate::pick_pr::pick`]).
 #[tauri::command]
 pub async fn ensure_pr_branch(
     path: String,
     number: u64,
     head_ref_name: String,
-) -> AppResult<String> {
-    let path = expand_tilde(&path);
-    let repo_path = std::path::Path::new(&path);
-    // Refuses a name that isn't a branch's before anything reaches a shell.
-    let as_branch = crate::github::pr_fetch_command(number, &head_ref_name)?;
-    let _guard = crate::git_lock::git_lock(&path).await;
-    let failed = |said: String| AppError::Other(format!("fetching the head of PR #{number} failed: {said}"));
-
-    let here = crate::git_ops::list_branches(repo_path).is_ok_and(|b| b.contains(&head_ref_name));
-    if !here {
-        run_git_fetch(&path, &as_branch).map_err(failed)?;
-        return Ok(head_ref_name);
-    }
-    run_git_fetch(&path, &crate::github::git_fetch_command(&format!("pull/{number}/head"))).map_err(failed)?;
-    let head = crate::git_ops::fetched_head(repo_path)?;
-    let has_head = |branch: &str| {
-        crate::git_ops::freshest_branch(repo_path, &[branch.to_string()], Some(&head)).is_ok_and(|b| b.has_commit == Some(true))
-    };
-    if has_head(&head_ref_name) {
-        return Ok(head_ref_name);
-    }
-    let remote = format!("origin/{head_ref_name}");
-    let own = crate::github::git_fetch_command(&format!("+refs/heads/{head_ref_name}:refs/remotes/{remote}"));
-    if run_git_fetch(&path, &own).is_ok() && has_head(&remote) {
-        return Ok(remote);
-    }
-    let own_name = format!("pr/{number}");
-    let fetched = run_git_fetch(&path, &crate::github::pr_fetch_command(number, &own_name)?);
-    if has_head(&own_name) {
-        return Ok(own_name);
-    }
-    Err(failed(fetched.err().unwrap_or_else(|| format!("'{own_name}' here has other commits; delete it and try again"))))
-}
-
-/// Run a `git fetch …` in the user's login shell; what it said, when it fails.
-fn run_git_fetch(path: &str, command: &str) -> Result<(), String> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-    let output = std::process::Command::new(&shell)
-        .arg("-l").arg("-c").arg(command)
-        .current_dir(path)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    url: Option<String>,
+    only_if_open: bool,
+) -> AppResult<crate::pick_pr::Picked> {
+    let pull = crate::pick_pr::Pull { number, head_ref_name, url };
+    crate::pick_pr::pick(std::path::Path::new(&expand_tilde(&path)), &pull, only_if_open, crate::pick_pr::LIMIT).await
 }
 
 /// The first of `branches`, or a later one that has all its commits and more,
@@ -8870,30 +8824,6 @@ pub async fn freshest_branch(
     commit: Option<String>,
 ) -> AppResult<crate::git_ops::FreshBranch> {
     crate::git_ops::freshest_branch(std::path::Path::new(&expand_tilde(&path)), &branches, commit.as_deref())
-}
-
-/// Where pull request `number` stands on GitHub now: `open`, `closed`,
-/// `merged`, or `missing` when there is none. An error when it can't be asked.
-#[tauri::command]
-pub async fn pull_request_state(path: String, number: u64) -> AppResult<String> {
-    let said = run_gh_in(&expand_tilde(&path), &format!("gh pr view {number} --json state --jq .state")).await;
-    pr_state_from(said)
-}
-
-/// [`pull_request_state`] from what `gh` said. A login shell may print before
-/// it, so only the last line counts.
-pub(crate) fn pr_state_from(said: AppResult<String>) -> AppResult<String> {
-    match said {
-        Ok(out) => {
-            let state = out.lines().last().unwrap_or("").trim().to_lowercase();
-            match state.as_str() {
-                "open" | "closed" | "merged" => Ok(state),
-                _ => Err(AppError::Other("GitHub CLI returned unexpected output".into())),
-            }
-        }
-        Err(e) if e.to_string().contains("Could not resolve to a PullRequest") => Ok("missing".into()),
-        Err(e) => Err(e),
-    }
 }
 
 /// Ask the `gh` CLI for the most recent PR on `branch` (any state). Returns
@@ -9479,10 +9409,10 @@ pub async fn archive_merged_workspaces(
     Ok(out)
 }
 
-/// The login-shell command `push_branch` runs for `branch`. The branch is
-/// single-quoted with `git_ops::quote_git_ref`, so it must pass
-/// `git_ops::is_git_ref_arg` first (a branch git lets exist, like `-x`, is
-/// refused before a shell runs, without echoing the name).
+/// The login-shell command `push_branch` runs for `branch`, both ends given as
+/// whole refs. The branch is single-quoted with `git_ops::quote_git_ref`, so it
+/// must pass `git_ops::is_git_ref_arg` first (a branch git lets exist, like
+/// `-x`, is refused before a shell runs, without echoing the name).
 pub fn push_command(branch: &str) -> AppResult<String> {
     if !crate::git_ops::is_git_ref_arg(branch) {
         return Err(AppError::Other(
@@ -9492,7 +9422,7 @@ pub fn push_command(branch: &str) -> AppResult<String> {
     Ok(format!(
         "git push --set-upstream {} {} 2>&1",
         crate::secret_scan::PUSH_REMOTE,
-        crate::git_ops::quote_git_ref(branch)
+        crate::git_ops::quote_git_ref(&format!("refs/heads/{branch}:refs/heads/{branch}"))
     ))
 }
 
@@ -9529,17 +9459,8 @@ pub async fn push_branch_in(
         .await?;
     }
 
-    // Read current branch shorthand to pass as upstream target.
-    let branch_out = crate::own_git::own_git(&workspace_path)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .map_err(|e| AppError::Other(format!("failed to read branch: {e}")))?;
-    let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
-    if branch.is_empty() || branch == "HEAD" {
-        return Err(AppError::Other(
-            "cannot push: not on a named branch".into(),
-        ));
-    }
+    let branch = crate::git_ops::head_branch(std::path::Path::new(&workspace_path))
+        .ok_or_else(|| AppError::Other("cannot push: not on a named branch".into()))?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let cmd = push_command(&branch)?;

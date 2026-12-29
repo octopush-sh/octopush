@@ -196,9 +196,10 @@ pub(crate) fn find_renames(diff: &mut git2::Diff<'_>, untracked: bool) {
 /// Mission Control's diff size (`git_ops::diff_size`).
 pub(crate) fn resolve_merge_base(repo: &Repository, head: Oid, base: &str) -> Option<Oid> {
     let mut bases: Vec<Oid> = Vec::new();
-    for name in [format!("origin/{base}"), base.to_string()] {
-        let Ok(obj) = repo.revparse_single(&name) else { continue };
-        let Ok(commit) = obj.peel_to_commit() else { continue };
+    let (theirs, ours) = (format!("refs/remotes/origin/{base}"), format!("refs/heads/{base}"));
+    // A base may be a remote-tracking branch itself (`origin/dev`).
+    for refs in [vec![theirs], vec![ours, format!("refs/remotes/{base}")]] {
+        let Some(commit) = crate::git_ops::commit_at(repo, &refs) else { continue };
         if let Ok(mb) = repo.merge_base(head, commit.id()) {
             if !bases.contains(&mb) {
                 bases.push(mb);
