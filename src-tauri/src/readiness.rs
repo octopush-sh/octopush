@@ -753,9 +753,9 @@ pub fn wants_codex(db: &crate::db::Db) -> bool {
     library_runs(db, stage_runs_codex)
 }
 
-/// Whether the Claude Code settings row shows: a saved pipeline, or a
-/// Routine with its model overrides, has a Claude Code CLI stage. A db error
-/// hides the row.
+/// Whether the Claude Code settings row and the auto memory rows (#2009)
+/// show: a saved pipeline, or a Routine with its model overrides, has a
+/// Claude Code CLI stage. A db error hides them.
 pub fn wants_claude_cli(db: &crate::db::Db) -> bool {
     library_runs(db, stage_runs_claude_cli)
 }

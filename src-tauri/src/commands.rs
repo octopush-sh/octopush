@@ -11004,6 +11004,56 @@ pub async fn claude_home_instructions_note() -> AppResult<Option<String>> {
         .map_err(|e| AppError::Other(format!("instructions task failed: {e}")))
 }
 
+/// Direct launcher, on a crew with an unsandboxed Claude Code CLI stage:
+/// "This repo's Claude Code memory is 312 lines (31 KB), past the 200-line /
+/// 25 KB that Claude Code loads, …" (#2009), with the file's path for "Open
+/// MEMORY.md". Measures the file only; `None` when it is under the limit,
+/// missing, or auto memory is off.
+#[tauri::command]
+pub async fn auto_memory_note(workspace_path: String) -> AppResult<Option<crate::auto_memory::OverLimit>> {
+    // The stage env may need the login shell resolved; keep it off the async runtime.
+    tokio::task::spawn_blocking(move || crate::auto_memory::over_limit(std::path::Path::new(&workspace_path)))
+        .await
+        .map_err(|e| AppError::Other(format!("auto memory task failed: {e}")))
+}
+
+/// One project whose repo's auto memory is past Claude Code's load limit.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAutoMemory {
+    pub project_id: String,
+    pub project_name: String,
+    #[serde(flatten)]
+    pub over: crate::auto_memory::OverLimit,
+}
+
+/// Readiness (#2009): every open project whose repo's auto memory is past
+/// Claude Code's load limit, once each repo, only while a saved crew or
+/// Routine has a Claude Code CLI stage (`readiness::wants_claude_cli`).
+#[tauri::command]
+pub async fn auto_memory_over_limit(state: State<'_, AppState>) -> AppResult<Vec<ProjectAutoMemory>> {
+    let projects: Vec<(String, String, String)> = {
+        let db = state.db.lock();
+        if !crate::readiness::wants_claude_cli(&db) {
+            return Ok(Vec::new());
+        }
+        db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2)).collect()
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut out: Vec<ProjectAutoMemory> = Vec::new();
+        for (project_id, project_name, path) in projects {
+            let Some(over) = crate::auto_memory::over_limit(std::path::Path::new(&path)) else { continue };
+            if out.iter().any(|o| o.over.path == over.path) {
+                continue;
+            }
+            out.push(ProjectAutoMemory { project_id, project_name, over });
+        }
+        out
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("auto memory task failed: {e}")))
+}
+
 /// A Run pane's Claude Code session: "Your Claude Code settings turn hooks
 /// off (disableAllHooks in ~/.claude/settings.json), so Run panes fall back
 /// to the terminal bell …" (#1778). Reads the user's settings file only;

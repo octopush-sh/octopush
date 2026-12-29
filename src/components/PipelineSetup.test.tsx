@@ -34,6 +34,7 @@ const cliVersionMock = vi.hoisted(() => vi.fn());
 const floorNoteMock = vi.hoisted(() => vi.fn());
 const knownBadMock = vi.hoisted(() => vi.fn());
 const homeInstructionsMock = vi.hoisted(() => vi.fn());
+const autoMemoryMock = vi.hoisted(() => vi.fn());
 const userSettingsMock = vi.hoisted(() => vi.fn());
 const codexTrustMock = vi.hoisted(() => vi.fn());
 const repoHooksMock = vi.hoisted(() => vi.fn());
@@ -52,7 +53,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
   return {
     ...actual,
     ipc: {
-      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, claudeUserSettingsNote: userSettingsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
+      ...actual.ipc, estimateRunCost: estimateMock, claudeCliVersion: cliVersionMock, claudeModelFloorNote: floorNoteMock, claudeKnownBadNote: knownBadMock, claudeHomeInstructionsNote: homeInstructionsMock, autoMemoryNote: autoMemoryMock, claudeUserSettingsNote: userSettingsMock, codexTrustNote: codexTrustMock, repoHooksNotice: repoHooksMock,
       skillShellOff: skillShellOffMock, setSkillShellOff: setSkillShellOffMock, acknowledgeRepoHooks: acknowledgeHooksMock,
       listRepoCrews: repoCrewsMock, readRepoCrew: readRepoCrewMock,
       planAutoResumeDefault: planResumeDefaultMock, modelRetirements: retirementsMock, managedClaudeEffort: managedEffortMock,
@@ -94,6 +95,8 @@ beforeEach(() => {
   knownBadMock.mockResolvedValue(null);
   homeInstructionsMock.mockReset();
   homeInstructionsMock.mockResolvedValue(null);
+  autoMemoryMock.mockReset();
+  autoMemoryMock.mockResolvedValue(null);
   userSettingsMock.mockReset();
   userSettingsMock.mockResolvedValue(null);
   codexTrustMock.mockReset();
@@ -720,6 +723,58 @@ describe("PipelineSetup Claude Code version preflight", () => {
     await screen.findByTestId("estimate-range");
     expect(homeInstructionsMock).not.toHaveBeenCalled();
     expect(screen.queryByTestId("launcher-claude-home-instructions")).not.toBeInTheDocument();
+  });
+
+  describe("auto memory past its load limit (#2009)", () => {
+    const over = {
+      path: "/Users/dev/.claude/projects/-Users-dev-repo/memory/MEMORY.md",
+      lines: 312,
+      bytes: 31 * 1024,
+      line: "This repo's Claude Code memory is 312 lines (31 KB), past the 200-line / 25 KB that Claude Code loads, so crew stages see only part of it.",
+    };
+
+    it("warns for an unsandboxed Claude Code stage, opens MEMORY.md, and still lets the run begin", async () => {
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      cliVersionMock.mockResolvedValue({ version: "2.1.354", floor: "2.1.314", belowFloor: false, knownBad: null });
+      autoMemoryMock.mockResolvedValue(over);
+      const onBegin = vi.fn();
+      const onOpenFile = vi.fn();
+      render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={onBegin} executingRun={false} onEditPipeline={vi.fn()} onOpenFile={onOpenFile} />);
+      const note = await screen.findByTestId("launcher-auto-memory");
+      expect(autoMemoryMock).toHaveBeenCalledWith("/tmp/w1");
+      expect(note).toHaveAttribute("data-tour", "direct-launcher-auto-memory");
+      expect(note).toHaveTextContent(over.line);
+      fireEvent.click(within(note).getByRole("button", { name: "Open MEMORY.md" }));
+      expect(onOpenFile).toHaveBeenCalledWith(over.path);
+      fireEvent.click(screen.getByRole("button", { name: /Begin the run/i }));
+      expect(onBegin).toHaveBeenCalled();
+    });
+
+    it("says nothing in a sandboxed mission, whose stages run with auto memory off", async () => {
+      useMissionsStore.setState({ missionByWorkspaceId: { w1: { execIsolation: "sandbox" } as any } });
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      autoMemoryMock.mockResolvedValue(over);
+      render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+      await screen.findByTestId("estimate-range");
+      expect(autoMemoryMock).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("launcher-auto-memory")).not.toBeInTheDocument();
+    });
+
+    it("never asks for a crew with no Claude Code stage", async () => {
+      autoMemoryMock.mockResolvedValue(over);
+      render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+      await screen.findByTestId("estimate-range");
+      expect(autoMemoryMock).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("launcher-auto-memory")).not.toBeInTheDocument();
+    });
+
+    it("has no open action without an editor to open it in", async () => {
+      storeState.pipelines = [cliPipe("claude-sonnet-5-5")];
+      autoMemoryMock.mockResolvedValue(over);
+      render(<PipelineSetup workspaceId="w1" workspacePath="/tmp/w1" defaultTask="build it" onBegin={vi.fn()} executingRun={false} onEditPipeline={vi.fn()} />);
+      const note = await screen.findByTestId("launcher-auto-memory");
+      expect(within(note).queryByRole("button")).toBeNull();
+    });
   });
 
   it("warns in amber when the user's own Claude Code settings won't load in a Claude Code stage, and still begins", async () => {

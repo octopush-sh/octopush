@@ -2996,6 +2996,7 @@ function App() {
                     defaultTask={activeWorkspace.task || ""}
                     linkedIssueKey={activeWorkspace.linkedIssueKey ?? null}
                     workspacePath={activeWorkspace.worktreePath || project.path}
+                    onOpenFile={(p) => navigateToFile(p, "editor")}
                   />
                 )}
                 </ErrorBoundary>
@@ -3381,6 +3382,7 @@ function App() {
           setSettingsFocus(null);
         }}
         onIssueTrackerConfigSaved={refreshIssueTrackerConfigured}
+        onOpenFile={activeWorkspace ? (p) => navigateToFile(p, "editor") : undefined}
       />
       </ErrorBoundary>
 

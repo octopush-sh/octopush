@@ -12,8 +12,10 @@ const listRoutines = vi.fn();
 const modelRetirements = vi.fn();
 const unapprovedRepoHooks = vi.fn();
 const acknowledgeRepoHooks = vi.fn();
+const autoMemoryOverLimit = vi.fn();
 vi.mock("../../lib/ipc", () => ({
   ipc: {
+    autoMemoryOverLimit: (...args: unknown[]) => autoMemoryOverLimit(...args),
     readinessCheck: (...args: unknown[]) => readinessCheck(...args),
     listPipelines: (...args: unknown[]) => listPipelines(...args),
     listRoutines: (...args: unknown[]) => listRoutines(...args),
@@ -60,6 +62,7 @@ beforeEach(() => {
   listRoutines.mockReset().mockResolvedValue([]);
   unapprovedRepoHooks.mockReset().mockResolvedValue({ unapproved: [], unreadableRoutineIds: [] });
   acknowledgeRepoHooks.mockReset().mockResolvedValue(undefined);
+  autoMemoryOverLimit.mockReset().mockResolvedValue([]);
   modelRetirements.mockReset().mockImplementation(async (models: string[]) =>
     models.filter((m) => m.startsWith("claude-sonnet-4-5")).map((model) => ({
       model, label: "Sonnet 4.5", platform: "firstParty", retires: "2026-11-30", replacement: "claude-sonnet-5-5", replacementLabel: "Sonnet 5.5",
@@ -77,6 +80,47 @@ function relay(agentModel: string) {
     }],
   };
 }
+
+describe("ReadinessCard · Claude Code memory (#2009)", () => {
+  const memory = (projectId: string, projectName: string, lines: number) => ({
+    projectId,
+    projectName,
+    path: `/Users/dev/.claude/projects/-Users-dev-${projectName}/memory/MEMORY.md`,
+    lines,
+    bytes: 31 * 1024,
+    line: `This repo's Claude Code memory is ${lines} lines (31 KB), past the 200-line / 25 KB that Claude Code loads, so crew stages see only part of it.`,
+  });
+
+  it("adds one row per project whose memory is past the limit, each opening its MEMORY.md", async () => {
+    autoMemoryOverLimit.mockResolvedValue([memory("a", "alpha", 312), memory("b", "beta", 240)]);
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    const onOpenFile = vi.fn();
+    render(<ReadinessCard onOpenFile={onOpenFile} />);
+    await waitFor(() => expect(screen.getAllByTestId("readiness-row-auto-memory")).toHaveLength(2));
+    const [first, second] = screen.getAllByTestId("readiness-row-auto-memory");
+    expect(first).toHaveAttribute("data-tour", "settings-readiness-auto-memory");
+    expect(first).toHaveAttribute("data-status", "warn");
+    expect(first).toHaveTextContent("Claude Code memory");
+    expect(first).toHaveTextContent("alpha");
+    expect(first).toHaveTextContent("312 lines");
+    expect(first).toHaveTextContent("so crew stages see only part of it. A sandboxed stage doesn't load it.");
+    expect(second).not.toHaveAttribute("data-tour");
+    fireEvent.click(within(second).getByRole("button", { name: /Open MEMORY.md/ }));
+    expect(onOpenFile).toHaveBeenCalledWith("/Users/dev/.claude/projects/-Users-dev-beta/memory/MEMORY.md");
+  });
+
+  it("reads again on Check again, and shows nothing when no memory is past the limit", async () => {
+    readinessCheck.mockResolvedValue([row({ id: "git", value: "2.39.3" })]);
+    render(<ReadinessCard />);
+    await waitFor(() => expect(autoMemoryOverLimit).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("readiness-row-auto-memory")).not.toBeInTheDocument();
+    autoMemoryOverLimit.mockResolvedValue([memory("a", "alpha", 312)]);
+    fireEvent.click(await screen.findByRole("button", { name: /Check again/ }));
+    const r = await screen.findByTestId("readiness-row-auto-memory");
+    // No editor to open it in (no workspace): no action.
+    expect(within(r).queryByRole("button")).toBeNull();
+  });
+});
 
 describe("ReadinessCard · repo hooks (#1596)", () => {
   const unapproved = (projectId: string, projectName: string, changedSinceAck = false) => ({

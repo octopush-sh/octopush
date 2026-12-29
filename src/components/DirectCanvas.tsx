@@ -35,9 +35,11 @@ interface Props {
   defaultTask: string;
   linkedIssueKey: string | null;
   workspacePath: string;
+  /** Open an absolute path in Review's editor (the launcher's "Open MEMORY.md"). */
+  onOpenFile?: (path: string) => void;
 }
 
-export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey, workspacePath }: Props) {
+export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey, workspacePath, onOpenFile }: Props) {
   const loadRuns = useRunsStore((s) => s.loadRuns);
   const refreshDetail = useRunsStore((s) => s.refreshDetail);
   const viewedId = useRunsStore((s) => s.getViewedRunId(workspaceId));
@@ -166,6 +168,7 @@ export function DirectCanvas({ active, workspaceId, defaultTask, linkedIssueKey,
         }
         executingRun={executingRun}
         onEditPipeline={(id) => setBuilder(id)}
+        onOpenFile={onOpenFile}
       />
     );
   } else {
