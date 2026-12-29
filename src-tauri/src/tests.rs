@@ -46973,3 +46973,124 @@ mod evidence_wiring_tests {
         assert_eq!(current_attempt(&rows), [json!({ "kind": "text", "text": "after" })]);
     }
 }
+
+/// A Codex stage on a service tier Octopush can't price (#1938).
+#[cfg(test)]
+mod codex_service_tier_tests {
+    use crate::db::Db;
+    use crate::orchestrator::cli_runner::{apply_service_tier, failed_stage, fail_keeping_usage};
+    use crate::token_engine::{cost_at_service_tier, prices_at_speed, ModelPrices, SERVICE_TIER_UNREADABLE};
+    use tempfile::NamedTempFile;
+
+    fn price() -> ModelPrices {
+        ModelPrices {
+            input_per_m: 2.0,
+            output_per_m: 8.0,
+            cache_read_per_m: 0.2,
+            cache_creation_per_m: 2.0,
+            cache_creation_1h_per_m: 2.0,
+        }
+    }
+
+    #[test]
+    fn a_tier_with_no_row_is_unpriced_never_standard() {
+        let p = Some(price());
+        for model in ["gpt-5.5", "gpt-5-codex"] {
+            assert_eq!(prices_at_speed(model, p, None), p, "no tier: standard");
+            assert_eq!(prices_at_speed(model, p, Some("standard")), p);
+            assert_eq!(prices_at_speed(model, p, Some("default")), p);
+            assert_eq!(prices_at_speed(model, p, Some("fast")), None, "{model}: no fast row");
+            assert_eq!(prices_at_speed(model, p, Some("flex")), None, "{model}: unknown tier");
+            assert_eq!(prices_at_speed(model, p, Some(SERVICE_TIER_UNREADABLE)), None);
+        }
+        // Claude's own speeds read as before.
+        assert_eq!(prices_at_speed("claude-opus-5", p, Some("normal")), p);
+        // The standard tier keeps the stage's standard cost; another has none.
+        assert_eq!(cost_at_service_tier("gpt-5.5", None, 0.42, 1, 1, 0, 0), Some(0.42));
+        assert_eq!(cost_at_service_tier("gpt-5.5", Some("fast"), 0.42, 1, 1, 0, 0), None);
+    }
+
+    #[test]
+    fn a_codex_outcome_on_an_unpriced_tier_keeps_its_tokens_at_no_cost() {
+        let mut out = failed_stage("x");
+        out.input_tokens = 1_000;
+        out.output_tokens = 200;
+        out.cost_usd = 0.42;
+        let standard = apply_service_tier(out.clone(), "gpt-5.5", None);
+        assert_eq!((standard.cost_usd, standard.cli.service_tier.clone()), (0.42, None), "standard: as today");
+        let fast = apply_service_tier(out.clone(), "gpt-5.5", Some("fast".into()));
+        assert_eq!((fast.cost_usd, fast.input_tokens, fast.output_tokens), (0.0, 1_000, 200));
+        assert_eq!(fast.cli.service_tier.as_deref(), Some("fast"));
+        let unknown = apply_service_tier(out, "gpt-5.5", Some(SERVICE_TIER_UNREADABLE.into()));
+        assert_eq!(unknown.cost_usd, 0.0);
+        // A stage failed after it ran (its .git changed) keeps the tier.
+        assert_eq!(fail_keeping_usage(fast, "changed").cli.service_tier.as_deref(), Some("fast"));
+    }
+
+    fn seed(db: &Db) -> (String, String) {
+        let now = chrono::Utc::now().to_rfc3339();
+        db.conn_ref()
+            .execute("INSERT INTO projects (id,name,path,created_at,last_opened) VALUES ('p1','P','/tmp/p',?1,?1)", [&now])
+            .unwrap();
+        db.conn_ref()
+            .execute(
+                "INSERT INTO workspaces (id,project_id,name,branch,created_at,last_active) VALUES ('w1','p1','W','main',?1,?1)",
+                [&now],
+            )
+            .unwrap();
+        let pid = db.insert_pipeline("P", "d", false).unwrap();
+        db.insert_pipeline_stage(&pid, 0, "implement", "gpt-5.5", "cli", false, None, 0, None, 25).unwrap();
+        let run = db.create_run("w1", &pid, "t", None, None, &[]).unwrap();
+        let stage = db.list_run_stages(&run).unwrap()[0].id.clone();
+        (run, stage)
+    }
+
+    fn ledger(db: &Db, stage: &str) -> (f64, String, Option<String>) {
+        db.conn_ref()
+            .query_row(
+                "SELECT cost_usd, cost_basis, speed FROM spend_events WHERE source_id = ?1 AND surface = 'direct'",
+                [stage],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_stage_on_the_fast_tier_is_booked_unpriced_and_stays_so() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        let (run, stage) = seed(&db);
+        db.set_run_stage_service_tier(&stage, Some("fast")).unwrap();
+        db.complete_run_stage(&stage, "done", 1_000, 200, 0, 0, 0.0, None).unwrap();
+        assert_eq!(ledger(&db, &stage), (0.0, "unpriced".into(), Some("fast".into())));
+        assert_eq!(db.service_tiers(&run).unwrap().get(&stage).map(String::as_str), Some("fast"));
+        // A price for the model doesn't bill the fast tier at the standard rate.
+        db.reprice_unpriced(&|_: &str| Some(price())).unwrap();
+        assert_eq!(ledger(&db, &stage), (0.0, "unpriced".into(), Some("fast".into())));
+        // A re-run clears it.
+        db.reset_run_stage(&stage, None, None).unwrap();
+        assert!(db.service_tiers(&run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stage_with_no_tier_is_priced_as_today() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        let (run, stage) = seed(&db);
+        db.set_run_stage_service_tier(&stage, None).unwrap();
+        db.complete_run_stage(&stage, "done", 1_000, 200, 0, 0, 0.42, None).unwrap();
+        assert_eq!(ledger(&db, &stage), (0.42, "computed".into(), None));
+        assert!(db.service_tiers(&run).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_config_books_the_stage_unpriced() {
+        let tmp = NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        let (_, stage) = seed(&db);
+        db.set_run_stage_service_tier(&stage, Some(SERVICE_TIER_UNREADABLE)).unwrap();
+        db.complete_run_stage(&stage, "done", 1_000, 200, 0, 0, 0.0, None).unwrap();
+        db.reprice_unpriced(&|_: &str| Some(price())).unwrap();
+        assert_eq!(ledger(&db, &stage).1, "unpriced");
+    }
+}

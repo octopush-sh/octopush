@@ -1012,6 +1012,12 @@ impl Db {
         // (`runner::api_stage_booking`). NULL on older rows, CLI stages and
         // stages whose provider reported no geo.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN inference_geo TEXT")?;
+        // #1938: a Codex stage attempt's service tier from the user's Codex
+        // config when it isn't the standard one (`fast`, or `unreadable`),
+        // copied onto its DIRECT ledger row's `speed` so the row stays
+        // unpriced while the tier has no price. NULL on older rows (priced
+        // as before), the standard tier and every other stage.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN service_tier TEXT")?;
         // #682: the token totals the stage's CLI session had reported by the end
         // of its last attempt (JSON `{"session": id, "usage": SessionUsage}`,
         // Codex only) — the baseline a `codex exec resume` subtracts, since a
@@ -9496,6 +9502,25 @@ impl Db {
         Ok(())
     }
 
+    /// Record a Codex stage attempt's service tier when it isn't the standard
+    /// one (#1938; `None` clears an earlier attempt's). Set before the
+    /// attempt's completion is recorded, so its DIRECT spend row carries it
+    /// (`record_direct_spend`).
+    pub fn set_run_stage_service_tier(&self, stage_id: &str, tier: Option<&str>) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET service_tier = ?2 WHERE id = ?1", params![stage_id, tier])?;
+        Ok(())
+    }
+
+    /// The run's stages whose last attempt ran on a service tier other than
+    /// the standard one: stage id → the tier.
+    pub fn service_tiers(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, service_tier FROM run_stages WHERE run_id = ?1 AND service_tier IS NOT NULL")?;
+        let rows = stmt.query_map(params![run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
     /// The run's stages that ran on another model than they asked for:
     /// stage id → the model that ran.
     pub fn ran_models(&self, run_id: &str) -> AppResult<std::collections::HashMap<String, String>> {
@@ -9645,7 +9670,8 @@ impl Db {
                 context_window = CASE WHEN ?2 = 'running' THEN NULL ELSE context_window END,
                 context_compact_at = CASE WHEN ?2 = 'running' THEN NULL ELSE context_compact_at END,
                 attempt_usage_unreported = CASE WHEN ?2 = 'running' THEN 0 ELSE attempt_usage_unreported END,
-                inference_geo = CASE WHEN ?2 = 'running' THEN NULL ELSE inference_geo END
+                inference_geo = CASE WHEN ?2 = 'running' THEN NULL ELSE inference_geo END,
+                service_tier = CASE WHEN ?2 = 'running' THEN NULL ELSE service_tier END
              WHERE id = ?1",
             params![stage_id, status, now],
         )?;
@@ -9913,21 +9939,21 @@ impl Db {
         cost_usd: f64,
         peer_spend: &[crate::orchestrator::types::PeerSpend],
     ) -> AppResult<()> {
-        type Attr = (String, Option<String>, String, Option<String>, bool, Option<String>);
+        type Attr = (String, Option<String>, String, Option<String>, bool, Option<String>, Option<String>);
         let attr: Option<Attr> = self
             .conn
             .query_row(
                 "SELECT r.workspace_id, w.project_id, COALESCE(s.ran_model, s.agent_model), r.mission_id,
-                        s.attempt_usage_unreported != 0, s.inference_geo
+                        s.attempt_usage_unreported != 0, s.inference_geo, s.service_tier
                  FROM run_stages s
                  JOIN runs r ON r.id = s.run_id
                  LEFT JOIN workspaces w ON w.id = r.workspace_id
                  WHERE s.id = ?1",
                 params![stage_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
             )
             .optional()?;
-        let Some((workspace_id, project_id, model, mission_id, usage_unreported, inference_geo)) = attr else {
+        let Some((workspace_id, project_id, model, mission_id, usage_unreported, inference_geo, service_tier)) = attr else {
             return Ok(()); // stage vanished — nothing to attribute
         };
         // Logbook: a stage that burned spend is active DIRECT work on the mission.
@@ -9979,7 +10005,8 @@ impl Db {
         // unknown subagent model under a priced stage model): unknown, never
         // free — even though the stage's own model has a price. An earlier
         // attempt's flag doesn't count (#860).
-        let cost_basis = if usage_unreported && cost_usd == 0.0 && tokens > 0 {
+        // So is $0 with tokens on a Codex service tier with no price (#1938).
+        let cost_basis = if (usage_unreported || service_tier.is_some()) && cost_usd == 0.0 && tokens > 0 {
             "unpriced"
         } else {
             crate::token_engine::ledger_cost_basis(&model, cost_usd, tokens)
@@ -10005,8 +10032,10 @@ impl Db {
             idempotency_key: Some(format!("direct:{stage_id}:{ts_utc}")),
             thread_id: None,
             origin: None,
-            // A stage aggregates many requests.
-            speed: None,
+            // A stage aggregates many requests; a Codex stage's requests all
+            // ran on its service tier (`set_run_stage_service_tier`), which
+            // the re-pricer prices only where it has a row for it (#1938).
+            speed: service_tier,
             // An API stage's geo (`set_run_stage_inference_geo`): the
             // re-pricer applies it, and one it can't price keeps the row
             // unpriced.
@@ -10145,7 +10174,7 @@ impl Db {
             "UPDATE run_stages
              SET status = 'pending', artifact = NULL, error = NULL,
                  started_at = NULL, finished_at = NULL, diff_snapshot = NULL,
-                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, refused_calls = 0, evidence = NULL, turns = NULL,
+                 blocked_questions = NULL, secret_hold = NULL, ran_model = NULL, inference_geo = NULL, service_tier = NULL, refused_calls = 0, evidence = NULL, turns = NULL,
                  baseline_commit = NULL, co_writers = NULL, held_same_files = 0,
                  context_tokens = NULL, context_window = NULL, context_compact_at = NULL,
                  input_tokens = 0, output_tokens = 0, cost_usd = 0, feedback = ?2, resume_feedback = NULL

@@ -10,6 +10,9 @@ import { keptPhrase } from "../lib/firstBuild";
 import {
   budgetUnenforceableNote,
   formatUsd,
+  stageUnpriced,
+  stageUnpricedTitle,
+  unpricedTierTitle,
   unpricedTitle,
   USAGE_UNREPORTED_TITLE,
   usageUnreportedNote,
@@ -56,16 +59,18 @@ export function RunLedger({ run, stages, kept = false }: Props) {
   }, [run.status, run.baselineUsd, kept]);
 
   const billed = stages.filter(
-    (s) => s.costUsd > 0 || s.usageUnreported || (s.unpricedModel && s.inputTokens + s.outputTokens > 0),
+    (s) => s.costUsd > 0 || s.usageUnreported || (stageUnpriced(s) && s.inputTokens + s.outputTokens > 0),
   );
-  // Spend the budget cannot see: an unpriced model, or a stage whose CLI
-  // stopped before it reported usage.
-  const unpriced = stages.filter((s) => s.unpricedModel || s.usageUnreported);
+  // Spend the budget cannot see: an unpriced model or Codex service tier, or
+  // a stage whose CLI stopped before it reported usage.
+  const unpriced = stages.filter((s) => stageUnpriced(s) || s.usageUnreported);
   const unpricedModels = [...new Set(stages.filter((s) => s.unpricedModel).map((s) => s.ranModel ?? s.agentModel))];
+  const unpricedTiers = [...new Set(stages.flatMap((s) => (s.unpricedTier && !s.unpricedModel ? [s.unpricedTier] : [])))];
   const unreported = stages.filter((s) => s.usageUnreported).length;
   const unenforceableTitle = [
     "The budget pauses the run on billed cost; unpriced stages bill $0, so it cannot stop their spend.",
     unpricedModels.length > 0 ? unpricedTitle(unpricedModels) : "",
+    ...unpricedTiers.map(unpricedTierTitle),
     unreported > 0 ? usageUnreportedTitle(unreported) : "",
   ].filter(Boolean).join(" ");
 
@@ -138,8 +143,8 @@ export function RunLedger({ run, stages, kept = false }: Props) {
                 <span className="text-octo-mute" title={USAGE_UNREPORTED_TITLE} data-tour="direct-ledger-usage-unreported-stage">
                   usage not reported
                 </span>
-              ) : s.unpricedModel && s.costUsd === 0 ? (
-                <span className="text-octo-mute" title={unpricedTitle([s.ranModel ?? s.agentModel])}>unpriced</span>
+              ) : stageUnpriced(s) && s.costUsd === 0 ? (
+                <span className="text-octo-mute" title={stageUnpricedTitle(s)}>unpriced</span>
               ) : (
                 <span className="octo-tabular text-octo-sage">{formatUsd(s.costUsd)}</span>
               )}

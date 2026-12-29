@@ -101,6 +101,38 @@ export function unpricedTitle(models: string[]): string {
   return `No price for ${names} — its calls are not counted as spend or as savings. Add a price in Settings › Models, then re-price.`;
 }
 
+/** `get_run`'s `unpricedTier` when Codex's config couldn't be read (#1938). */
+export const SERVICE_TIER_UNREADABLE = "unreadable";
+
+/** The note on a Codex stage's card for the service tier that leaves it unpriced (#1938). */
+export function unpricedTierNote(tier: string): string {
+  return tier === SERVICE_TIER_UNREADABLE ? "tier unknown" : `${tier} tier`;
+}
+
+/** Why a Codex stage on `tier` reads unpriced (#1938). */
+export function unpricedTierTitle(tier: string): string {
+  const why =
+    tier === SERVICE_TIER_UNREADABLE
+      ? "Octopush couldn't read Codex's service tier from its config, so it can't price this stage."
+      : `Codex ran this stage on the \`${tier}\` service tier, which Octopush can't price yet.`;
+  return `${why} Its calls are not counted as spend or as savings, never at the standard rate.`;
+}
+
+/** A stage whose spend reads "unpriced": its model has no price, or (Codex) its service tier has none. */
+export function stageUnpriced(s: { unpricedModel?: boolean; unpricedTier?: string | null }): boolean {
+  return !!s.unpricedModel || !!s.unpricedTier;
+}
+
+/** The tooltip of a stage that reads "unpriced". */
+export function stageUnpricedTitle(s: {
+  unpricedModel?: boolean;
+  unpricedTier?: string | null;
+  ranModel?: string | null;
+  agentModel: string;
+}): string {
+  return s.unpricedTier && !s.unpricedModel ? unpricedTierTitle(s.unpricedTier) : unpricedTitle([s.ranModel ?? s.agentModel]);
+}
+
 /**
  * Tooltip for a stage with usage whose cost is unknown: Codex stopped before
  * reporting its usage, a stopped Claude stage streamed usage Octopush can't

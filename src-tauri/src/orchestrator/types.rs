@@ -438,6 +438,13 @@ pub struct CliOutcomeMeta {
     /// or a geo it can't price, so a row whose cost can't be known stays
     /// unpriced. `None` for CLI stages and when no geo was reported.
     pub inference_geo: Option<String>,
+    /// A Codex stage's service tier from the user's Codex config when it
+    /// isn't the standard one (`fast`, or `token_engine::SERVICE_TIER_UNREADABLE`
+    /// when the config can't be read; `cli_runner::apply_service_tier`). The
+    /// drive records it on the stage and its DIRECT row, which stays unpriced
+    /// while the tier has no price. `None` for the standard tier and every
+    /// other stage.
+    pub service_tier: Option<String>,
     /// An API stage's requests with no price that its own figures leave out
     /// (`runner::api_stage_booking`): the drive records each as its own $0
     /// unpriced DIRECT row carrying its geo (`Db::record_direct_unpriced`),

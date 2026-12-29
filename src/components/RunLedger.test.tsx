@@ -94,6 +94,21 @@ describe("RunLedger", () => {
     expect(cell.parentElement!.textContent).not.toContain("$0.00");
   });
 
+  it("shows a Codex stage on a tier it can't price as unpriced, never $0.00 (#1938)", () => {
+    const withTier = [
+      ...stages,
+      { id: "s3", role: "implement", agentModel: "gpt-5.5", costUsd: 0, inputTokens: 5000, outputTokens: 400, unpricedTier: "fast" },
+    ] as unknown as RunStage[];
+    render(<RunLedger run={{ ...baseRun, budgetUsd: 0.05, detached: false } as Run} stages={withTier} />);
+    const note = screen.getByTestId("ledger-budget-unenforceable");
+    expect(note.textContent).toBe("· budget not enforceable: 1 stage unpriced");
+    expect(note.getAttribute("title")).toContain("`fast` service tier");
+    fireEvent.click(screen.getByRole("button", { name: /saved/i }));
+    const cell = screen.getByText("unpriced");
+    expect(cell.getAttribute("title")).toContain("Codex ran this stage on the `fast` service tier");
+    expect(cell.parentElement!.textContent).not.toContain("$0.00");
+  });
+
   it("shows a Codex stage stopped before reporting usage as 'usage not reported', never $0.00", () => {
     const withUnreported = [
       ...stages,

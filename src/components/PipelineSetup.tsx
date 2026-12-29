@@ -388,6 +388,19 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesCodex, workspacePath]);
+  // A Codex service tier Codex's config layers set (the repo's own when it's
+  // trusted) and Octopush can't price (#1938): those stages read unpriced,
+  // never at the standard rate.
+  const [codexTierLine, setCodexTierLine] = useState<string | null>(null);
+  useEffect(() => {
+    setCodexTierLine(null);
+    if (!usesCodex) return;
+    let alive = true;
+    ipc.codexServiceTierNote(workspacePath || null)
+      .then((n) => { if (alive) setCodexTierLine(n); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesCodex, workspacePath]);
   // What the repo's own committed Claude Code config (hooks, status line,
   // .mcp.json servers) runs in a Claude Code stage. Read-only, calm.
   const [repoHooks, setRepoHooks] = useState<RepoHooksNotice | null>(null);
@@ -865,6 +878,17 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   <p className="m-0 text-[12px] leading-[1.5] text-octo-sage">{codexTrust.how} The run can still begin.</p>
                 </div>
               </div>
+            )}
+            {codexTierLine && (
+              <p
+                data-tour="direct-launcher-codex-tier"
+                data-testid="launcher-codex-tier"
+                title="Octopush doesn't change your Codex config. The run can still begin."
+                className={`octo-rise-in ${NOTE} text-octo-warning`}
+              >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
+                <span className="min-w-0 break-words">{codexTierLine}</span>
+              </p>
             )}
             {codexCommitLine && (
               <p

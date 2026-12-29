@@ -22,7 +22,15 @@ import { useRunsStore } from "../stores/runsStore";
 import { useElapsed } from "../hooks/useElapsed";
 import { prefersReducedMotion } from "../lib/motion";
 import { tourId } from "../lib/tour/ids";
-import { formatEstimateUsd, formatUsd, unpricedTitle, USAGE_UNREPORTED_TITLE } from "../lib/cost";
+import {
+  formatEstimateUsd,
+  formatUsd,
+  stageUnpriced,
+  stageUnpricedTitle,
+  unpricedTierNote,
+  unpricedTierTitle,
+  USAGE_UNREPORTED_TITLE,
+} from "../lib/cost";
 import { RunFlowNav, railEdgeFade, useRailEdges } from "./RunFlowNav";
 
 interface Props {
@@ -204,7 +212,7 @@ function StageCard({
   // A running card names its model short (`opus-5-5`), full id in the tooltip.
   const modelLabel = running ? shortModel(s.agentModel) : s.agentModel;
   const ctx = running ? stageContextReading(currentContext(s, liveContext)) : null;
-  const metaNotes = [s.ranModel ? ranOnNote(s.ranModel) : "", effortShown ? s.effort ?? "" : "", escalatedNote].filter(Boolean);
+  const metaNotes = [s.ranModel ? ranOnNote(s.ranModel) : "", s.unpricedTier ? unpricedTierNote(s.unpricedTier) : "", effortShown ? s.effort ?? "" : "", escalatedNote].filter(Boolean);
   const ctxShed = ctx ? subjectShedsContext(String(index + 1), modelLabel, ctx.cardLabel, metaNotes) : false;
 
   const looping = s.loopTargetPosition !== null;
@@ -347,6 +355,16 @@ function StageCard({
                 {ranOnNote(s.ranModel)}
               </span>
             )}
+            {/* A Codex service tier Octopush can't price (#1938): amber, a fact to check. */}
+            {s.unpricedTier && (
+              <span
+                className="octo-pop-in shrink-0 text-octo-warning"
+                title={unpricedTierTitle(s.unpricedTier)}
+                data-tour="direct-stage-service-tier"
+              >
+                {unpricedTierNote(s.unpricedTier)}
+              </span>
+            )}
             {effortShown && (
               <span className="shrink-0 text-octo-sage" title="Reasoning effort for this stage">
                 {s.effort}
@@ -404,7 +422,7 @@ function StageCard({
 function EssenceMeta({ stage: s, position }: { stage: RunStage; position: string }) {
   const hasTokens = s.inputTokens > 0 || s.outputTokens > 0;
   const unreported = s.usageUnreported && s.costUsd === 0;
-  const unpriced = !unreported && s.unpricedModel && s.costUsd === 0 && hasTokens;
+  const unpriced = !unreported && stageUnpriced(s) && s.costUsd === 0 && hasTokens;
   const hasMeta = s.costUsd > 0 || hasTokens || unreported;
   // "usage not reported" (18ch) never fits the 17ch line; the card says "unreported".
   const cost = unreported ? "unreported" : unpriced ? "unpriced" : formatEstimateUsd(s.costUsd);
@@ -423,7 +441,7 @@ function EssenceMeta({ stage: s, position }: { stage: RunStage; position: string
             {cost}
           </span>
         ) : unpriced ? (
-          <span className="shrink-0 text-octo-mute" title={unpricedTitle([s.ranModel ?? s.agentModel])}>
+          <span className="shrink-0 text-octo-mute" title={stageUnpricedTitle(s)}>
             {cost}
           </span>
         ) : (

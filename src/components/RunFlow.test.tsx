@@ -367,6 +367,34 @@ describe("RunFlow — a stage that ran on another model (#791)", () => {
   });
 });
 
+describe("RunFlow — a Codex stage on a service tier Octopush can't price (#1938)", () => {
+  it("notes the tier in amber on the card, saying it can't be priced", () => {
+    const fast = [mk({ id: "a", status: "done", substrate: "cli", agentModel: "gpt-5.5", unpricedTier: "fast" })];
+    render(<RunFlow stages={fast} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />);
+    const note = screen.getByText("fast tier");
+    expect(note.className).toContain("text-octo-warning");
+    expect(note.getAttribute("title")).toContain("Codex ran this stage on the `fast` service tier, which Octopush can't price yet.");
+    expect(note).toHaveAttribute("data-tour", "direct-stage-service-tier");
+  });
+
+  it("reads its essence cost as unpriced with the tier's reason, never $0.00", () => {
+    const stages = [
+      mk({ id: "i", position: 0, status: "done", agentModel: "gpt-5.5", unpricedTier: "unreadable", inputTokens: 1_200, outputTokens: 300 }),
+      mk({ id: "s", position: 1, status: "running", startedAt: 1 }),
+    ];
+    const { container } = render(<RunFlow stages={stages} selectedStageId="s" beaconStageId="s" onSelectStage={() => {}} />);
+    const label = screen.getByText("unpriced");
+    expect(label.getAttribute("title")).toContain("couldn't read Codex's service tier");
+    expect(container.textContent).not.toContain("$0.00");
+  });
+
+  it("says nothing on the standard tier", () => {
+    const standard = [mk({ id: "a", status: "done", substrate: "cli", agentModel: "gpt-5.5", unpricedTier: null })];
+    render(<RunFlow stages={standard} selectedStageId="a" beaconStageId={null} onSelectStage={() => {}} />);
+    expect(screen.queryByText(/tier/)).not.toBeInTheDocument();
+  });
+});
+
 describe("RunFlow — tool calls Claude Code refused (#893)", () => {
   it("adds the amber count to a done card's verdict, which stays the last non-refusal notice", () => {
     live.liveByStage = {

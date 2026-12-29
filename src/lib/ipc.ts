@@ -516,6 +516,11 @@ export interface RunStage {
    *  `system/init` named another than `agentModel` (set by `get_run`; #791).
    *  null/absent = it ran on the model it asked for. */
   ranModel?: string | null;
+  /** The service tier a Codex stage's last attempt ran on, when Octopush has
+   *  no price for it (`fast`, or `unreadable` when Codex's config couldn't be
+   *  read; set by `get_run`; #1938): its spend reads "unpriced", never at the
+   *  standard rate. null/absent = priced. */
+  unpricedTier?: string | null;
   /** How many tool calls Claude Code refused in the stage's last attempt
    *  (its result event's `permission_denials`; set by `get_run`; #893).
    *  0/absent = none. Each is in the stage's journal as "refused · …". */
@@ -2789,6 +2794,11 @@ export const ipc = {
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
+  /** The launcher's amber line naming the service tier Codex's config layers set (a trusted
+   *  `workspacePath`'s `.codex/config.toml` included) and its file, which leaves Codex stages
+   *  unpriced (#1938); null on the standard tier. Reads Codex's config only. */
+  codexServiceTierNote: (workspacePath: string | null) =>
+    invoke<string | null>("codex_service_tier_note", { workspacePath }),
   /** The MCP servers a read-only Claude Code stage in this workspace goes without (the repo's `.mcp.json` and the user's own), sorted. Read-only. */
   claudeWithheldMcpServers: (workspacePath: string) =>
     invoke<string[]>("claude_withheld_mcp_servers", { workspacePath }),

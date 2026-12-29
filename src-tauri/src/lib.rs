@@ -13,6 +13,7 @@ pub mod connection;
 pub mod claude_hooks;
 pub mod claude_login;
 pub mod claude_plan;
+pub mod codex_service_tier;
 pub mod codex_trust;
 mod commands;
 pub mod context;
@@ -597,6 +598,7 @@ pub fn run() {
             commands::claude_user_hooks_off_note,
             commands::claude_user_settings_note,
             commands::codex_trust_note,
+            commands::codex_service_tier_note,
             commands::claude_withheld_mcp_servers,
             commands::repo_hooks_notice,
             commands::repo_hooks_halt_notice,
