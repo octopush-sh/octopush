@@ -633,6 +633,9 @@ function ResultWindow({
           lines={4}
           copy={() => workspaceReport(state.message, workspaceId)}
           className="text-left text-[12px] leading-relaxed text-octo-rouge"
+          // Opened, a long message scrolls in the window rather than being
+          // clipped by it (#2000).
+          openClassName="octo-scroll max-h-32 overflow-y-auto"
         />
         <button type="button" onClick={() => useRunRecipeStore.getState().open(workspaceId)} className={LINK}>
           Read it in Open it

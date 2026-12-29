@@ -3,7 +3,7 @@
 // answers: not checked yet, checking, the rows, or that no checks came back.
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle, Circle, Clock, Copy, Loader2, RotateCw, XCircle } from "lucide-react";
-import type { ReadinessCheck } from "../../lib/ipc";
+import { ipc, type ProjectAutoMemory, type ReadinessCheck } from "../../lib/ipc";
 import { copyToClipboard } from "../../lib/clipboard";
 import { useReadinessStore } from "../../stores/readinessStore";
 import { usePipelineStore } from "../../stores/pipelineStore";
@@ -34,14 +34,19 @@ const PENDING: StatusStyle = { word: "Unknown", tone: "text-octo-mute", Icon: Ci
 
 /** The rows a tour can point at. */
 const ROW_TOUR: Partial<Record<ReadinessCheck["id"], string>> = {
+  "claude-settings": tourId("settings-readiness-claude-settings"),
   disk: tourId("settings-readiness-disk"),
   codex: tourId("settings-readiness-codex"),
   models: tourId("settings-readiness-models"),
 };
 
 /** `onShowCaches` closes Settings and opens the footer's Workspace Caches;
- *  the disk row links to it when space runs low. */
-export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = {}) {
+ *  the disk row links to it when space runs low. `onOpenFile` opens a path in
+ *  Review's editor (an auto memory row's "Open MEMORY.md"). */
+export function ReadinessCard({
+  onShowCaches,
+  onOpenFile,
+}: { onShowCaches?: () => void; onOpenFile?: (path: string) => void } = {}) {
   const checks = useReadinessStore((s) => s.checks);
   const checkedAt = useReadinessStore((s) => s.checkedAt);
   const loading = useReadinessStore((s) => s.loading);
@@ -80,6 +85,20 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
   // One row per open project, or Routine's project (#1620), whose repo hooks
   // aren't approved (#1596), read again on every check.
   const unapprovedHooks = useUnapprovedRepoHooks(null, checkedAt);
+
+  // One row per open project whose repo's Claude Code auto memory is past
+  // what Claude Code loads (#2009), read again on every check. The backend
+  // answers only while a saved crew or Routine has a Claude Code CLI stage.
+  const [memories, setMemories] = useState<ProjectAutoMemory[]>([]);
+  useEffect(() => {
+    if (checkedAt === null) return;
+    let alive = true;
+    Promise.resolve()
+      .then(() => ipc.autoMemoryOverLimit())
+      .then((m) => { if (alive) setMemories(m ?? []); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [checkedAt, checks]);
 
   // The Claude Code row's recommended note (#1002, #1065): a `run` fix
   // (interactive sessions share worktrees) shows only while a Run-mode
@@ -171,6 +190,49 @@ export function ReadinessCard({ onShowCaches }: { onShowCaches?: () => void } = 
                     onApprove={() => unapprovedHooks.approve(u)}
                     facts={() => [["Check", "Repo hooks"], ["Repo", u.projectName], ["Time", reportTime(checkedAt)]]}
                   />
+                </div>
+              </li>
+            ))}
+            {memories.map((m, i) => (
+              <li
+                key={m.path}
+                data-tour={i === 0 ? tourId("settings-readiness-auto-memory") : undefined}
+                data-testid="readiness-row-auto-memory"
+                data-status="warn"
+                className={`octo-rise-in ${ROW_PAD}`}
+                style={{ animationDelay: `${(rows.length + unapprovedHooks.list.length + i) * 40}ms` }}
+              >
+                <div className="flex items-center gap-3">
+                  <span className="shrink-0 text-octo-warning" title="Claude Code memory: past its load limit">
+                    <AlertTriangle size={14} strokeWidth={1.75} aria-hidden />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className={`truncate ${ROW_TITLE}`}>Claude Code memory</div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-octo-sage">{m.projectName}</div>
+                  </div>
+                  <span className="octo-tabular shrink-0 text-right font-mono text-[11px] text-octo-warning">
+                    {m.lines} lines
+                  </span>
+                </div>
+                <div className="mt-2 pl-[26px]">
+                  <p className="octo-selectable text-[12px] leading-[1.5] text-octo-sage">
+                    {m.line} A sandboxed stage doesn't load it.
+                  </p>
+                  {onOpenFile && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenFile(m.path)}
+                      title={`Open ${m.path} in Review's editor to trim it`}
+                      className={`group mt-1.5 inline-flex items-center gap-1.5 rounded-control text-[12.5px] font-medium text-octo-ivory ${FOCUS_RING}`}
+                    >
+                      Open MEMORY.md
+                      <ArrowRight
+                        size={13}
+                        aria-hidden
+                        className="text-octo-mute transition-[color,transform] duration-[var(--dur-quick)] ease-[var(--ease-octo)] group-hover:translate-x-0.5 group-hover:text-octo-brass"
+                      />
+                    </button>
+                  )}
                 </div>
               </li>
             ))}

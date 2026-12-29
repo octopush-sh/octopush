@@ -32,9 +32,12 @@ interface Props {
   focus?: "budgets" | null;
   onClose: () => void;
   onIssueTrackerConfigSaved?: () => void;
+  /** Open an absolute path in Review's editor (Readiness's "Open MEMORY.md");
+   *  absent with no workspace to open it in. Settings closes first. */
+  onOpenFile?: (path: string) => void;
 }
 
-export function Settings({ open, initialTab = "general", focus = null, onClose, onIssueTrackerConfigSaved }: Props) {
+export function Settings({ open, initialTab = "general", focus = null, onClose, onIssueTrackerConfigSaved, onOpenFile }: Props) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
 
   // When (re)opened, jump to the requested tab.
@@ -101,6 +104,14 @@ export function Settings({ open, initialTab = "general", focus = null, onClose, 
                   usePerfStore.getState().setDetailsOpen(true);
                   onClose();
                 }}
+                onOpenFile={
+                  onOpenFile
+                    ? (path) => {
+                        onClose();
+                        onOpenFile(path);
+                      }
+                    : undefined
+                }
               />
             )}
             {tab === "projects" && <ProjectsPane />}

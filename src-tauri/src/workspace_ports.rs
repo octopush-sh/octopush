@@ -138,11 +138,12 @@ pub fn ensure(db: &Db, workspace_id: &str) -> Option<PortBlock> {
     }
 }
 
-/// The block of the workspace whose worktree is `root` (a Run session's
-/// project root), allocated now if it has none.
-pub fn ensure_for_root(db: &Db, root: &str) -> Option<PortBlock> {
-    let (id, _) = db.workspace_by_path(root).ok().flatten()?;
-    ensure(db, &id)
+/// The block of the live workspace whose worktree is the folder `root` (a Run
+/// session's project root), allocated now if it has none
+/// (`workspace::live_at`); `None` with archived ones alone.
+pub fn ensure_for_root(db: &Mutex<Db>, root: &str) -> Option<PortBlock> {
+    let here = crate::workspace::live_at(db, root).ok()??;
+    ensure(&db.lock(), &here)
 }
 
 /// A port a workspace's process listens on, as the frontend reads it.

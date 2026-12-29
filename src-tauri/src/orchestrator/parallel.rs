@@ -54,13 +54,29 @@ fn name(custom: Option<&str>, role: &str) -> String {
 /// Whether `s` can't change the worktree: [`super::stage_read_only`] on its
 /// EFFECTIVE model (escalation applied), the one `Orchestrator::is_codex_cli`
 /// uses, so an escalated stage isn't classed on a dialect it no longer runs.
-pub(crate) fn read_only(db: &Db, s: &RunStageRow) -> bool {
+/// `mcp` is the registry its MCP servers would run in ([`mcp_reads`]).
+pub(crate) fn read_only(db: &Db, s: &RunStageRow, mcp: Option<&crate::mcp::McpRegistry>) -> bool {
     use super::cli_runner::{dialect_for_model, CliDialect};
     let model = super::Orchestrator::effective_model(s);
     // The role matters only for a Codex CLI stage; skip the lookup otherwise.
     let needs_role = s.substrate == "cli" && dialect_for_model(model) == CliDialect::Codex;
     let role = if needs_role { db.get_role(&s.role).ok().flatten() } else { None };
-    super::stage_read_only(&s.substrate, model, s.tools.as_deref(), role.as_ref())
+    // Only an API stage gets its servers' tools.
+    let reads = s.substrate != "api" || mcp_reads(db, &s.id, mcp);
+    super::stage_read_only(&s.substrate, model, s.tools.as_deref(), role.as_ref(), reads)
+}
+
+/// Whether every MCP tool run stage `stage_id` may call is marked read-only
+/// (#1956): true with no servers; with some, only when `mcp` runs each on
+/// its pinned config and every tool it listed is marked read-only. Starts
+/// nothing, so a server not started yet counts as one that may write.
+pub(crate) fn mcp_reads(db: &Db, stage_id: &str, mcp: Option<&crate::mcp::McpRegistry>) -> bool {
+    let Ok(servers) = db.get_stage_mcp_servers(stage_id) else { return false };
+    if servers.is_empty() {
+        return true;
+    }
+    let (Some(registry), Ok(pinned)) = (mcp, db.get_stage_mcp_pinned(stage_id)) else { return false };
+    registry.known_read_only(&pinned, &servers)
 }
 
 /// The co-writers of `s`, whose row is from before they were recorded: every
@@ -72,7 +88,7 @@ pub(crate) fn by_time(db: &Db, stages: &[RunStageRow], s: &RunStageRow) -> Vec<C
     let after = |end: &str| end > began;
     stages
         .iter()
-        .filter(|w| w.id != s.id && !read_only(db, w))
+        .filter(|w| w.id != s.id && !read_only(db, w, None))
         .filter(|w| match (&w.started_at, &w.finished_at) {
             (Some(_), end) => end.as_deref().is_none_or(after),
             (None, _) => db.last_attempt_archived_at(&w.id).as_deref().is_some_and(after),
@@ -166,7 +182,9 @@ pub fn turns(db: &Db, crew: &[StageDraft]) -> Vec<Turns> {
         .iter()
         .zip(&roles)
         .map(|(s, role)| {
-            let reads = super::stage_read_only(&s.substrate, &s.agent_model, s.tools.as_deref(), role.as_ref());
+            // Before a run nothing says what its MCP servers' tools are.
+            let reads =
+                super::stage_read_only(&s.substrate, &s.agent_model, s.tools.as_deref(), role.as_ref(), s.mcp_servers.is_empty());
             lane(db, reads, &s.role, s.parallel_safe, s.substrate == "cli" && dialect_for_model(&s.agent_model) == CliDialect::Codex)
         })
         .collect();
@@ -294,9 +312,15 @@ pub fn same_files(db: &Db, run_id: &str) -> AppResult<Vec<SameFilesLine>> {
 pub(crate) struct Checked {
     /// A stage's id and what to say on it.
     pub notices: Vec<(String, String)>,
-    /// The files the stages report having changed, in lower case, when each
+    /// The files the stages report having changed, by [`file_key`], when each
     /// of them says them all.
     pub reported: Option<HashSet<String>>,
+}
+
+/// A file's name as a Mac's volume compares it (`name_fold::fold`): two
+/// names that differ only in case or in Unicode form are one file there.
+pub(crate) fn file_key(file: &str) -> String {
+    crate::name_fold::fold(file)
 }
 
 /// Compare the files that the stages of `batch`, just ended, report having
@@ -310,8 +334,7 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
     let near = |a: &RunStageRow, b: &RunStageRow| (batch.contains(&a.id) || batch.contains(&b.id)) && (lists(a, b) || lists(b, a));
     let group: Vec<&RunStageRow> = stages.iter().filter(|s| stages.iter().any(|o| near(s, o))).collect();
     let mut out = Checked { reported: Some(HashSet::new()), ..Default::default() };
-    // Each file by its name in lower case (two names that differ only in it
-    // are one file on a Mac), as first written, with who changed it.
+    // Each file by its [`file_key`], as first written, with who changed it.
     let mut changed: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
     let (mut resumed, mut cut, mut idle) = (Vec::new(), Vec::new(), Vec::new());
     // A review's loop-back can go on with the session of an attempt that was
@@ -321,7 +344,11 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
         let mut entries = evidence::current_attempt(&db.list_stage_log(&s.id)?);
         let done = since[i].as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
         let done = done.map_or(i64::MIN, |at| at.timestamp_millis());
-        if let Some(last) = entries.iter().rposition(|e| e["at"].as_i64().is_some_and(|at| at <= done)) {
+        // That attempt's entries are before the marker of a start that went
+        // on with its session: never past the last one, so a pass whose
+        // clock was set back since isn't taken for it.
+        let carried = entries.iter().rposition(|e| e["kind"] == "reset").unwrap_or(0);
+        if let Some(last) = entries[..carried].iter().rposition(|e| e["at"].as_i64().is_some_and(|at| at <= done)) {
             entries.drain(..=last);
         }
         resumed.push(entries.iter().any(|e| e["kind"] == "reset" && e["resumed"] == true));
@@ -332,17 +359,25 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
             out.reported = None;
         }
         for file in files.unwrap_or_default().0.into_iter().collect::<BTreeSet<_>>() {
-            let key = file.to_lowercase();
+            let key = file_key(&file);
             if let Some(reported) = &mut out.reported {
                 reported.insert(key.clone());
             }
-            changed.entry(key).or_insert_with(|| (file, Vec::new())).1.push(i);
+            // A stage can name one file in two ways: it is named once.
+            let by = &mut changed.entry(key).or_insert_with(|| (file, Vec::new())).1;
+            if !by.contains(&i) {
+                by.push(i);
+            }
         }
     }
     // Both list each other, or the one that doesn't went on with the session
     // that ran beside the other. One that ended before the other was sent back
-    // ran beside an earlier attempt of it.
-    let beside = |i: usize, j: usize| lists(group[i], group[j]) && (group[i].finished_at.is_none() || group[i].finished_at >= since[j]);
+    // ran beside an earlier attempt of it; two of the batch just ended ran
+    // together, whatever the clock said in between.
+    let ended = |i: usize| batch.contains(&group[i].id);
+    let beside = |i: usize, j: usize| {
+        lists(group[i], group[j]) && ((ended(i) && ended(j)) || group[i].finished_at.is_none() || group[i].finished_at >= since[j])
+    };
     let together = |i: usize, j: usize| {
         let (ij, ji) = (beside(i, j), beside(j, i));
         i != j && (ij || ji) && (ij || resumed[i]) && (ji || resumed[j])
@@ -368,7 +403,7 @@ pub(crate) fn check_same_files(db: &Db, run_id: &str, batch: &[String]) -> AppRe
         let ids = |of: &[CoWriter]| of.iter().map(|s| s.stage_id.clone()).collect::<Vec<_>>();
         let said: Vec<&SameFiles> = unseen.iter().filter(|r| ids(&r.stages) == ids(&stages)).collect();
         let cut = files.len() > evidence::FILES_KEPT || who.iter().any(|i| cut[*i]);
-        files.retain(|f| !said.iter().any(|r| r.files.contains(f)));
+        files.retain(|f| !said.iter().any(|r| r.files.iter().any(|s| file_key(s) == file_key(f))));
         if said.iter().any(|r| r.cut) || (files.is_empty() && !cut) {
             continue;
         }

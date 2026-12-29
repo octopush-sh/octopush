@@ -975,6 +975,11 @@ impl Db {
         // #1944: 1 while an Action stage waits, not started, for the director
         // to see files that two stages changed side by side.
         add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN held_same_files INTEGER NOT NULL DEFAULT 0")?;
+        // #1921: the worktree as the stage's last attempt left it (a dangling
+        // snapshot commit, `git_baseline::capture_baseline`), which a start
+        // that continues its session compares with the worktree then. NULL ⇒
+        // none was taken, or a start since cleared it.
+        add_column_if_missing(&self.conn, "ALTER TABLE run_stages ADD COLUMN parked_snapshot TEXT")?;
         // The Routine that dispatched the run, stamped once at dispatch and
         // kept after the Routine fires again or is deleted. NULL ⇒ not a
         // Routine's run.
@@ -1128,8 +1133,8 @@ impl Db {
         // axes: git-state (worktree/readonly/ephemeral/pr) and execution
         // (none/sandbox/container/cloud). `workspace_id` is NULLABLE so
         // design/probe missions can live without a worktree. The partial UNIQUE
-        // index enforces the core invariant: never two *active* missions writing
-        // the same checkout (readonly missions may share freely). See
+        // index keeps one *active* mission per workspace, except that several on
+        // `readonly` may share one (whose agents may write it, #2155). See
         // docs/superpowers/plans/2026-07-17-missions-reframe-master-plan.md.
         self.conn.execute_batch(
             r#"
@@ -2166,7 +2171,37 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// The workspace whose worktree is `path`, as `(id, project_id)`.
+    /// Every workspace that has a worktree, archived ones too, in the order
+    /// they were made.
+    pub fn workspace_folders(&self) -> AppResult<Vec<WorkspaceFolder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, worktree_path, status = 'archived' FROM workspaces
+             WHERE worktree_path IS NOT NULL AND worktree_path != '' ORDER BY created_at, rowid",
+        )?;
+        let rows = stmt.query_map([], row_to_workspace_folder)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// [`Self::workspace_folders`], each with whether what a person starts in it
+    /// is held to its mission: never, since a purpose is a preset and not a
+    /// permission (#2155). Everything of Octopush's own that starts in a folder
+    /// asks here (`ship_barrier::held_by`); a run nobody watches is held by the
+    /// run itself (`orchestrator::launch::run_ships_nothing`).
+    pub fn workspace_folders_held(&self) -> AppResult<Vec<(WorkspaceFolder, bool)>> {
+        Ok(self.workspace_folders()?.into_iter().map(|folder| (folder, false)).collect())
+    }
+
+    /// Every project and its folder, closed ones too: `(id, path)`.
+    pub fn project_folders(&self) -> AppResult<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare("SELECT id, path FROM projects ORDER BY created_at, rowid")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// A workspace whose worktree is `path`, as `(id, project_id)`: any row's,
+    /// an archived one's too, so only for what belongs to one as well (its
+    /// spend). What asks which workspace a folder is now uses
+    /// `same_folder::Here`.
     pub fn workspace_by_path(&self, path: &str) -> AppResult<Option<(String, String)>> {
         self.conn
             .query_row(
@@ -2176,14 +2211,6 @@ impl Db {
             )
             .optional()
             .map_err(Into::into)
-    }
-
-    /// The live workspaces (not archived) whose worktree is `path`, by id: a
-    /// folder can carry an archived one's row beside its own.
-    pub fn live_workspaces_at(&self, path: &str) -> AppResult<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT id FROM workspaces WHERE worktree_path = ?1 AND status != 'archived'")?;
-        let rows = stmt.query_map(params![path], |r| r.get(0))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// The first port of workspace `id`'s block (#1219), allocating the lowest
@@ -4508,10 +4535,9 @@ impl Db {
     }
 
     /// The `git_isolation` of an active mission on this workspace that DIFFERS
-    /// from `git_isolation`, if any. Keeps one checkout to a single isolation
-    /// mode — the invariant the `active_mission_for_workspace`-based confinement
-    /// resolution relies on (a readonly + writer mix on one checkout would be
-    /// unsafe). `None` = no conflict.
+    /// from `git_isolation`, if any. Keeps one workspace to a single git state,
+    /// which what a Routine's run is held to is read from
+    /// (`active_mission_for_workspace`, any one of them). `None` = no conflict.
     pub fn conflicting_active_isolation(
         &self,
         workspace_id: &str,
@@ -5335,21 +5361,6 @@ impl Db {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    /// The project a worktree belongs to: a workspace's, or a project opened
-    /// at that path.
-    pub fn project_id_for_worktree(&self, path: &str) -> AppResult<Option<String>> {
-        let id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT project_id FROM workspaces WHERE worktree_path = ?1
-                 UNION ALL SELECT id FROM projects WHERE path = ?1 LIMIT 1",
-                params![path],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(id)
     }
 
     /// The entry hash the user approved for a project's MCP server (#1245).
@@ -7538,8 +7549,8 @@ impl Db {
         // The `critique` role is read-only-oriented ("verify claims with your
         // tools"); we override the per-stage tool allowlist so the measure/find
         // stages can RUN profilers (`run_command`) while the report stage stays
-        // read-only. (The mission is readonly regardless — the sandbox blocks any
-        // write — but a tight allowlist keeps the agent from even trying.)
+        // read-only. The crew is read-only through its roles and tools, whatever
+        // the mission's checkout (#2155).
         let profile_tools = r#"["read_file","list_files","run_command"]"#;
         let read_tools = r#"["read_file","list_files"]"#;
         let model = crate::provider_router::builtin_anthropic_model_tagged("balanced");
@@ -7562,8 +7573,8 @@ impl Db {
             ),
             (
                 "Report", true,
-                "Write the findings as your final answer (the stage artifact — you can't write files in a \
-                 read-only mission): the regression, the evidence, and a RECOMMENDED fix described in \
+                "Write the findings as your final answer (the stage artifact: this stage writes no files): \
+                 the regression, the evidence, and a RECOMMENDED fix described in \
                  words (not applied). End with the honest boundary — what you could and could NOT measure \
                  in this environment. To actually apply the fix, the director starts a `fix` mission.",
                 read_tools,
@@ -10701,6 +10712,20 @@ impl Db {
         Ok(id)
     }
 
+    /// Whether a Routine runs in workspace `workspace_id`: one is set to it
+    /// (turned off too, since it can be turned on again), or a run a Routine
+    /// dispatched there hasn't ended.
+    pub fn routine_runs_in(&self, workspace_id: &str) -> AppResult<bool> {
+        let any = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM routines WHERE fixed_workspace_id = ?1 AND workspace_mode != 'fresh')
+                 OR EXISTS(SELECT 1 FROM runs WHERE workspace_id = ?1 AND routine_id IS NOT NULL
+                           AND status NOT IN ('completed', 'aborted'))",
+            params![workspace_id],
+            |r| r.get(0),
+        )?;
+        Ok(any)
+    }
+
     /// Override a stage's tool-turn budget (used by Resume/Re-run with N turns).
     pub fn set_stage_max_iterations(&self, stage_id: &str, max_iterations: i64) -> AppResult<()> {
         self.conn.execute(
@@ -10718,6 +10743,21 @@ impl Db {
             params![stage_id, baseline],
         )?;
         Ok(())
+    }
+
+    /// Persist the worktree as the stage's attempt left it (#1921), or clear it.
+    pub fn set_stage_parked_snapshot(&self, stage_id: &str, snapshot: Option<&str>) -> AppResult<()> {
+        self.conn.execute("UPDATE run_stages SET parked_snapshot = ?2 WHERE id = ?1", params![stage_id, snapshot])?;
+        Ok(())
+    }
+
+    /// The worktree as the stage's last attempt left it, when it was taken.
+    pub fn get_stage_parked_snapshot(&self, stage_id: &str) -> AppResult<Option<String>> {
+        let snapshot = self
+            .conn
+            .query_row("SELECT parked_snapshot FROM run_stages WHERE id = ?1", params![stage_id], |r| r.get::<_, Option<String>>(0))
+            .optional()?;
+        Ok(snapshot.flatten())
     }
 
     /// Record which other stages could write in the worktree since this
@@ -10762,10 +10802,15 @@ impl Db {
     /// stage's session (#1483): the marker says `resumed`, and `touched` when
     /// another stage worked in the worktree since this one last did, so what
     /// this one checked before may no longer hold. Notices are no work.
-    pub fn append_stage_log_resumed(&self, run_id: &str, stage_id: &str) -> AppResult<()> {
+    /// `worktree` is how it compares with when the stage's session stopped
+    /// (#1921): `changed` (a hand edit while it waited, say) makes the marker
+    /// say `edited`, and `unknown` says `touched` too.
+    pub fn append_stage_log_resumed(&self, run_id: &str, stage_id: &str, worktree: Option<&str>) -> AppResult<()> {
+        let (edited, unsure) = (worktree == Some("changed"), worktree == Some("unknown"));
         self.conn.execute(
             "INSERT INTO stage_log (run_id, stage_id, entry)
-             SELECT ?1, ?2, CASE WHEN EXISTS (
+             SELECT ?1, ?2, CASE WHEN ?3 THEN '{\"kind\":\"reset\",\"resumed\":true,\"edited\":true}'
+             WHEN ?4 OR EXISTS (
                  SELECT 1 FROM stage_log other
                  WHERE other.run_id = ?1 AND other.stage_id <> ?2
                    AND CASE WHEN json_valid(other.entry) THEN json_extract(other.entry, '$.kind') END IN ('text', 'tool', 'tool_result')
@@ -10777,7 +10822,7 @@ impl Db {
                ) THEN '{\"kind\":\"reset\",\"resumed\":true,\"touched\":true}'
                ELSE '{\"kind\":\"reset\",\"resumed\":true}' END
              WHERE EXISTS (SELECT 1 FROM stage_log WHERE stage_id = ?2)",
-            params![run_id, stage_id],
+            params![run_id, stage_id, edited, unsure],
         )?;
         Ok(())
     }
@@ -11073,6 +11118,20 @@ pub struct StageCommits {
     /// Limit: a commit made in the same worktree by another process during
     /// the batch (Talk, a terminal, Review) still counts.
     pub new_tip: bool,
+}
+
+/// Where a workspace's worktree is, and whether the workspace is archived: an
+/// archived one keeps its path, which another can have by now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceFolder {
+    pub id: String,
+    pub project_id: String,
+    pub worktree: String,
+    pub archived: bool,
+}
+
+fn row_to_workspace_folder(r: &rusqlite::Row) -> rusqlite::Result<WorkspaceFolder> {
+    Ok(WorkspaceFolder { id: r.get(0)?, project_id: r.get(1)?, worktree: r.get(2)?, archived: r.get(3)? })
 }
 
 #[derive(serde::Serialize, Clone, Debug)]

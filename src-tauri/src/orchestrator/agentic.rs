@@ -1327,10 +1327,10 @@ pub async fn run_agentic_loop_billed(
             };
             let denied = denial.is_some();
             let stopped_before = denied || blind.is_some();
-            let (result, exit_ok, refused) = if let Some(msg) = denial {
-                (msg, false, None)
+            let (result, exit, refused) = if let Some(msg) = denial {
+                (msg, None, None)
             } else if let Some(refusal) = blind {
-                (refusal, false, None)
+                (refusal, None, None)
             } else {
                 let wp = workspace_path.to_path_buf();
                 let name = u.name.clone();
@@ -1346,25 +1346,24 @@ pub async fn run_agentic_loop_billed(
                 tokio::task::spawn_blocking(move || {
                     if let Some(tools) = &first_build {
                         let done = tools.execute(&wp, &name, &input, &cancel_flag, &seen);
-                        return (done.text, done.ok, done.refused);
+                        return (done.text, done.exit, done.refused);
                     }
                     // A write over a file this loop hasn't read, or that
                     // changed since, is refused (#1165).
                     if let Some(refusal) = crate::file_seen::refusal(&seen, &wp, &name, &input) {
-                        return (refusal, false, None);
+                        return (refusal, None, None);
                     }
-                    let (result, ok) =
+                    let (result, ok, exit) =
                         execute_tool_with_env(&wp, &name, &input, roots.as_deref(), Some(&cancel_flag), check.as_ref(), ships_nothing, &env);
                     crate::file_seen::note(&seen, &wp, &name, &input, ok);
-                    (result, ok, None)
+                    (result, exit, None)
                 })
                 .await
-                .unwrap_or_else(|e| (format!("tool execution task failed: {e}"), false, None))
+                .unwrap_or_else(|e| (format!("tool execution task failed: {e}"), None, None))
             };
             // What the first-build boundary refused goes into the journal,
             // counted for the build's receipt (#1318).
-            // A command that ran and met the boundary on the way did run, but
-            // its exit status may be the boundary's.
+            // A command that ran and met the boundary on the way did run.
             let met_boundary = refused.is_some() && crate::orchestrator::first_build::ran_in_sandbox(&result);
             let never_ran = stopped_before || (refused.is_some() && !met_boundary);
             if let Some(action) = refused {
@@ -1372,9 +1371,9 @@ pub async fn run_agentic_loop_billed(
             }
             let ok = !denied && !crate::orchestrator::live::looks_like_error(&result);
             let mut entry = if u.name == "run_command" {
-                // The exit status too, for the stage's evidence (#1483), and
+                // The exit code too, for the stage's evidence (#1483), and
                 // whether it was refused before it ran: that is no failed run.
-                crate::orchestrator::evidence::api_result(ok, &result, (!met_boundary).then_some(exit_ok), never_ran)
+                crate::orchestrator::evidence::api_result(ok, &result, exit, never_ran)
             } else {
                 serde_json::json!({ "kind": "tool_result", "ok": ok, "detail": crate::orchestrator::live::summarize(&result) })
             };

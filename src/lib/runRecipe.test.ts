@@ -122,7 +122,7 @@ describe("run recipes", () => {
     expect(recipePromise(page, 40020)).toContain("read-only on 127.0.0.1:40020");
     expect(recipePromise(vite, 40020)).toContain("port 40020 as OCTOPUSH_PORT and PORT");
     expect(recipePromise(unknown, null)).toBe("Octopush can't tell how to run this workspace yet.");
-    expect(postureLine({ mode: "Ask first", sandboxed: true, shipsNothing: true })).toBe("Ask first · sandboxed · ships nothing");
+    expect(postureLine({ mode: "Ask first", sandboxed: true })).toBe("Ask first · sandboxed");
     expect(postureLine(null)).toBeNull();
   });
 });

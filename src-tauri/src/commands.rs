@@ -66,7 +66,7 @@ pub async fn create_session(
     // Auto-configure context from project root.
     let mut guard = ContextGuard::auto_configure(&id, root_path);
     // The workspace's port block (#1219), when the root is a workspace's worktree.
-    let ports = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root);
+    let ports = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root);
     if let Some(block) = ports {
         guard.set_ports(block);
     }
@@ -2021,21 +2021,17 @@ pub async fn delete_workspace(
     crate::fleet_status::refresh_later(&app);
 
     // Its sandbox build caches go with it, unless another workspace still
-    // sits at the same path (they key the cache by path, a trailing `/`
-    // ignored). Off the IPC thread: a cargo or npm cache can be large.
-    if let Some(path) = db_path {
-        let trimmed = path.trim_end_matches('/').to_string();
-        let shared = [trimmed.clone(), format!("{trimmed}/")]
-            .iter()
-            .any(|p| state.db.lock().workspace_by_path(p).ok().flatten().is_some());
-        if !shared {
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = crate::orchestrator::sandbox::remove_workspace_build_caches(&path) {
-                    tracing::warn!(error = %e, "could not remove the workspace's build caches");
-                }
-            });
-        }
-    }
+    // has the same folder, an archived one too (it can be restored); one that
+    // can't be ruled out keeps them. Off the IPC thread: the disk is asked
+    // whose folder it is, and a cargo or npm cache can be large.
+    let db = std::sync::Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace::remove_kept_for(&db, db_path, |folder| {
+            if let Err(e) = crate::orchestrator::sandbox::remove_workspace_build_caches(&folder) {
+                tracing::warn!(error = %e, "could not remove the workspace's build caches");
+            }
+        });
+    });
     Ok(())
 }
 
@@ -2812,7 +2808,7 @@ pub async fn revoke_project_mcp_server(
 ) -> AppResult<bool> {
     let project = match (project_id, workspace_path) {
         (Some(p), _) => Some(p),
-        (None, Some(w)) => state.db.lock().project_id_for_worktree(&w)?,
+        (None, Some(w)) => crate::workspace::project_at(&state.db, &w)?,
         (None, None) => None,
     };
     let project = project.ok_or_else(|| AppError::Other("No project to revoke the server in.".into()))?;
@@ -2900,9 +2896,8 @@ pub async fn set_thread_mcp_server(
 
 /// A Talk conversation's permission mode (#1146), as stored and as its
 /// turns run it: `plan` (Plan only), `edit` (Edit freely, also every
-/// conversation that never set one) or `ask`. `effective` is `plan` when the
-/// workspace's active mission is read-only, whatever is stored, and
-/// `forced` says so (Plan only stored too), so the Composer locks its control.
+/// conversation that never set one) or `ask`. `effective` is the one in
+/// force, which no mission changes (#2155); `forced` stays false.
 #[derive(serde::Serialize)]
 pub struct ThreadPermissionMode {
     stored: &'static str,
@@ -3497,7 +3492,7 @@ pub async fn get_run(
 
 /// What [`get_run`] answers, from the store alone.
 pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id: &str) -> AppResult<serde_json::Value> {
-    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
+    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), (posture, by_routine), first_build, journal, ends_with, earlier_loops) = {
         let db = store.lock();
         let run = db.get_run(run_id)?;
         let first_build = match &run {
@@ -3519,7 +3514,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
             db.ran_models(run_id)?,
             (db.refused_call_counts(run_id)?, db.stage_evidence(run_id)?),
             (db.stage_contexts(run_id)?, db.stage_compact_points(run_id)?),
-            db.run_posture(run_id)?,
+            (db.run_posture(run_id)?, db.run_routine_id(run_id)?.is_some()),
             first_build,
             if first_build { db.first_build_journal(run_id)? } else { Vec::new() },
             ends_with,
@@ -3602,6 +3597,7 @@ pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id
         "provenanceSubjects": provenance_subjects,
         "firstBuild": first_build,
         "posture": posture,
+        "byRoutine": by_routine,
         "autoDecisions": tally.auto_decisions,
         "boundaryRefusals": tally.boundary_refusals,
         "boundaryProof": tally.proof,
@@ -4657,7 +4653,7 @@ pub async fn update_run_stage(
     max_iterations: Option<i64>,
     loop_mode: Option<String>,
 ) -> AppResult<()> {
-    // A model that runs on Codex in a mission that ships nothing (#1275).
+    // A model that runs on Codex in a Routine's run that ships nothing (#1275).
     crate::orchestrator::launch::refuse_edit_in_ship_nothing(&state.db, &run_id, &stage_id, agent_model.as_deref())?;
     // A First build keeps its last gate (#1318).
     if checkpoint == Some(false) {
@@ -4935,32 +4931,142 @@ pub struct EditorChoice {
     pub command: String,
 }
 
-/// (id, display name, CLI binary) for editors we know how to launch.
-const KNOWN_EDITORS: &[(&str, &str, &str)] = &[
-    ("vscode", "VS Code", "code"),
-    ("cursor", "Cursor", "cursor"),
-    ("zed", "Zed", "zed"),
-    ("sublime", "Sublime Text", "subl"),
-    ("intellij", "IntelliJ IDEA", "idea"),
+/// An editor we know how to launch.
+struct KnownEditor {
+    id: &'static str,
+    name: &'static str,
+    /// Its CLI binary, looked for on PATH.
+    bin: &'static str,
+    /// (app bundle, display name) to look in, in order, when `bin` isn't on
+    /// PATH or links to nothing. The CLI sits at `Contents/Resources/app/bin/<bin>`.
+    bundles: &'static [(&'static str, &'static str)],
+}
+
+const KNOWN_EDITORS: &[KnownEditor] = &[
+    KnownEditor { id: "vscode", name: "VS Code", bin: "code", bundles: &[] },
+    // Cursor became Grok Build (Nov 30, 2026); its update renames the app,
+    // which leaves the `cursor` link on PATH pointing at nothing (#1993).
+    KnownEditor {
+        id: "cursor",
+        name: "Cursor",
+        bin: "cursor",
+        bundles: &[("Grok Build.app", "Grok Build"), ("Cursor.app", "Cursor")],
+    },
+    KnownEditor { id: "zed", name: "Zed", bin: "zed", bundles: &[] },
+    KnownEditor { id: "sublime", name: "Sublime Text", bin: "subl", bundles: &[] },
+    KnownEditor { id: "intellij", name: "IntelliJ IDEA", bin: "idea", bundles: &[] },
 ];
 
-/// True if `bin` is an executable found on PATH.
-pub(crate) fn binary_on_path(bin: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&paths) {
-        if dir.join(bin).is_file() {
-            return true;
+/// The first file named `bin` in `path_var`'s directories. A link to nothing
+/// doesn't count: `is_file` follows links, so a dangling one is skipped.
+fn find_on_path(bin: &str, path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    for dir in std::env::split_paths(path_var?) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
         }
         #[cfg(target_os = "windows")]
         for ext in ["exe", "cmd", "bat"] {
-            if dir.join(format!("{bin}.{ext}")).is_file() {
-                return true;
+            let candidate = dir.join(format!("{bin}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
-    false
+    None
+}
+
+/// True if `bin` is an executable found on PATH.
+pub(crate) fn binary_on_path(bin: &str) -> bool {
+    find_on_path(bin, std::env::var_os("PATH").as_deref()).is_some()
+}
+
+/// The Applications folders an editor's app bundle may sit in: the system's,
+/// then the user's.
+fn editor_app_dirs() -> Vec<std::path::PathBuf> {
+    let mut out = vec![std::path::PathBuf::from("/Applications")];
+    if let Some(home) = dirs::home_dir() {
+        out.push(home.join("Applications"));
+    }
+    out
+}
+
+/// Where `editor`'s CLI is, and the name to show for it: on PATH first, else
+/// inside one of its app bundles in `app_dirs`. The name follows the bundle
+/// the CLI belongs to, so a `cursor` link into Grok Build reads "Grok Build".
+fn locate_editor(
+    editor: &KnownEditor,
+    path_var: Option<&std::ffi::OsStr>,
+    app_dirs: &[std::path::PathBuf],
+) -> Option<(String, std::path::PathBuf)> {
+    if let Some(found) = find_on_path(editor.bin, path_var) {
+        let real = std::fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
+        let name = editor
+            .bundles
+            .iter()
+            .find(|(bundle, _)| real.components().any(|c| c.as_os_str() == *bundle))
+            .map_or(editor.name, |(_, name)| *name);
+        return Some((name.to_string(), found));
+    }
+    for (bundle, name) in editor.bundles {
+        for dir in app_dirs {
+            let cli = dir
+                .join(bundle)
+                .join("Contents/Resources/app/bin")
+                .join(editor.bin);
+            if cli.is_file() {
+                return Some((name.to_string(), cli));
+            }
+        }
+    }
+    None
+}
+
+/// The editors found with this PATH and these Applications folders.
+pub(crate) fn detect_editors_in(
+    path_var: Option<&std::ffi::OsStr>,
+    app_dirs: &[std::path::PathBuf],
+) -> Vec<EditorChoice> {
+    KNOWN_EDITORS
+        .iter()
+        .filter_map(|e| {
+            let (name, program) = locate_editor(e, path_var, app_dirs)?;
+            // On PATH the command stays the bare binary, as the user would type it.
+            let command = if find_on_path(e.bin, path_var).is_some() {
+                e.bin.to_string()
+            } else {
+                program.to_string_lossy().into_owned()
+            };
+            Some(EditorChoice { id: e.id.to_string(), name, command })
+        })
+        .collect()
+}
+
+/// The program to run for a configured editor command's first word: a known
+/// editor's bare binary resolves through `locate_editor` (so a saved `cursor`
+/// still opens after the app was renamed); anything else runs as written.
+pub(crate) fn resolve_editor_program(
+    program: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    app_dirs: &[std::path::PathBuf],
+) -> std::path::PathBuf {
+    KNOWN_EDITORS
+        .iter()
+        .find(|e| e.bin == program)
+        .and_then(|e| locate_editor(e, path_var, app_dirs))
+        .map_or_else(|| std::path::PathBuf::from(program), |(_, p)| p)
+}
+
+/// The error shown when an editor command couldn't start: it names the command.
+pub(crate) fn editor_spawn_error(program: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "Couldn't open the editor: `{program}` wasn't found. It isn't on PATH, \
+             or it links to an app that was moved or renamed."
+        )
+    } else {
+        format!("Couldn't open the editor: `{program}` didn't start ({e}).")
+    }
 }
 
 /// Split an editor command string into (program, args). Returns None if empty.
@@ -4971,48 +5077,59 @@ pub(crate) fn split_editor_command(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((program, args))
 }
 
-/// Resolve which editor command to run: the configured override, else the
-/// first autodetected editor.
-fn resolve_editor_command() -> Option<String> {
+/// Resolve which editor to run, as (program, args): the configured override,
+/// else the first autodetected editor.
+fn resolve_editor() -> Option<(std::path::PathBuf, Vec<String>)> {
+    let path_var = std::env::var_os("PATH");
+    let app_dirs = editor_app_dirs();
     if let Ok(settings) = crate::settings::load_settings() {
-        if let Some(cmd) = settings.editor_command {
-            let trimmed = cmd.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+        if let Some((program, args)) = settings
+            .editor_command
+            .as_deref()
+            .and_then(split_editor_command)
+        {
+            let program = resolve_editor_program(&program, path_var.as_deref(), &app_dirs);
+            return Some((program, args));
         }
     }
     KNOWN_EDITORS
         .iter()
-        .find(|(_, _, cmd)| binary_on_path(cmd))
-        .map(|(_, _, cmd)| cmd.to_string())
+        .find_map(|e| locate_editor(e, path_var.as_deref(), &app_dirs))
+        .map(|(_, program)| (program, Vec::new()))
 }
 
 #[tauri::command]
 pub async fn detect_editors() -> AppResult<Vec<EditorChoice>> {
-    Ok(KNOWN_EDITORS
-        .iter()
-        .filter(|(_, _, cmd)| binary_on_path(cmd))
-        .map(|(id, name, cmd)| EditorChoice {
-            id: id.to_string(),
-            name: name.to_string(),
-            command: cmd.to_string(),
-        })
-        .collect())
+    Ok(detect_editors_in(
+        std::env::var_os("PATH").as_deref(),
+        &editor_app_dirs(),
+    ))
 }
 
 #[tauri::command]
 pub async fn open_in_editor(path: String) -> AppResult<()> {
     let path = expand_tilde(&path);
-    if let Some(cmd) = resolve_editor_command() {
-        if let Some((program, args)) = split_editor_command(&cmd) {
-            std::process::Command::new(&program)
-                .args(&args)
-                .arg(&path)
-                .spawn()
-                .map_err(|e| AppError::Other(format!("Failed to open editor: {e}")))?;
-            return Ok(());
+    if let Some((program, args)) = resolve_editor() {
+        let shown = program.display().to_string();
+        let mut child = std::process::Command::new(&program)
+            .args(&args)
+            .arg(&path)
+            .spawn()
+            .map_err(|e| AppError::Other(editor_spawn_error(&shown, &e)))?;
+        // An editor CLI hands the path to its app and exits. One that fails
+        // straight away (its app gone) is reported, not swallowed.
+        for _ in 0..15 {
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    return Err(AppError::Other(format!(
+                        "Couldn't open the editor: `{shown}` failed ({status})."
+                    )));
+                }
+                Ok(Some(_)) | Err(_) => return Ok(()),
+                Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            }
         }
+        return Ok(());
     }
     // No editor configured or detected — fall back to the OS default.
     open_file_in_system(path).await
@@ -5229,8 +5346,10 @@ fn terminal_session_options(
 /// says so. Called every few seconds (`lib.rs`), so a mission that comes to
 /// ship nothing, in the app or through `octopush-mcp`, reaches terminals
 /// already open, attached or not. A terminal whose barrier can't be set up
-/// is stopped rather than left running outside it. Talk's own shells and
-/// background commands keep their own rules. Then each terminal's proof is
+/// is stopped rather than left running outside it; one whose mission the
+/// database can't say this time is left as it is until the next round.
+/// Talk's own shells and background commands keep their own rules. Then each
+/// terminal's proof is
 /// judged (#1787, `PtyManager::judge_proofs`): a shell that hasn't reported
 /// after its startup files, or that an exec replaced, gets its pane's line,
 /// and nothing more. Only while its mission still ships nothing: a terminal
@@ -5305,12 +5424,10 @@ fn unheld_barrier(
 /// first hands over). The sweep's verdict
 /// stands: the shell isn't read again, nor restarted twice for a posture
 /// (`PtyManager::restart_judged`, #1725). `Ok(true)` while the mission
-/// ships nothing.
+/// ships nothing (`ship_barrier::sweep_env_for`).
 fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_client::TerminalInfo, ws: &str) -> AppResult<bool> {
-    if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(ws)) {
-        return Ok(false);
-    }
-    if unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, ws))?.is_none() {
+    let Some(barrier) = crate::ship_barrier::sweep_env_for(&state.db, ws) else { return Ok(false) };
+    if unheld_barrier(app, state, t, barrier)?.is_none() {
         return Ok(true);
     }
     let (label, cwd) = {
@@ -5328,23 +5445,17 @@ fn restart_terminal_if_unheld(app: &AppHandle, state: &AppState, t: &crate::pty_
 
 /// [`restart_unheld_terminals`] for a Run session opened on a workspace's
 /// worktree, with the environment `create_session` gives one. `Ok(true)`
-/// while the workspace's mission ships nothing.
+/// while a mission there ships nothing (`ship_barrier::sweep_env_at`).
 fn restart_session_if_unheld(
     app: &AppHandle,
     state: &AppState,
     t: &crate::pty_client::TerminalInfo,
     session: &Session,
 ) -> AppResult<bool> {
-    let ws = state.db.lock().workspace_by_path(&session.project_root).ok().flatten().map(|(id, _)| id);
-    let Some(ws) = ws else { return Ok(false) };
-    if !crate::permissions::mission_ships_nothing(&state.db.lock().active_mission_for_workspace(&ws)) {
-        return Ok(false);
-    }
-    let Some(barrier) = unheld_barrier(app, state, t, crate::ship_barrier::terminal_env_for(&state.db, &ws))? else {
-        return Ok(true);
-    };
+    let Some(barrier) = crate::ship_barrier::sweep_env_at(&state.db, &session.project_root) else { return Ok(false) };
+    let Some(barrier) = unheld_barrier(app, state, t, barrier)? else { return Ok(true) };
     let mut guard = ContextGuard::auto_configure(&session.id, Path::new(&session.project_root));
-    if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db.lock(), &session.project_root) {
+    if let Some(block) = crate::workspace_ports::ensure_for_root(&state.db, &session.project_root) {
         guard.set_ports(block);
     }
     let mut env = run_terminal_env(&guard, &session.agent.model);
@@ -7916,9 +8027,8 @@ pub async fn revert_hunk(workspace_path: String, hunk_text: String) -> AppResult
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::own_git(&workspace_path)
         .args(["apply", "--reverse", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -7943,9 +8053,8 @@ pub async fn apply_hunk(workspace_path: String, hunk_text: String) -> AppResult<
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::own_git(&workspace_path)
         .args(["apply", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -7970,9 +8079,8 @@ pub async fn stage_hunk(workspace_path: String, hunk_text: String) -> AppResult<
     tmp.flush()
         .map_err(|e| AppError::Other(format!("failed to flush hunk: {e}")))?;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["apply", "--cached", "-p1", tmp.path().to_str().unwrap_or("")])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git apply: {e}")))?;
 
@@ -7987,9 +8095,8 @@ pub async fn stage_hunk(workspace_path: String, hunk_text: String) -> AppResult<
 #[tauri::command]
 pub async fn stage_all_changes(workspace_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "-A"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
 
@@ -8004,9 +8111,8 @@ pub async fn stage_all_changes(workspace_path: String) -> AppResult<()> {
 #[tauri::command]
 pub async fn stage_file(workspace_path: String, file_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8021,9 +8127,8 @@ pub async fn stage_file(workspace_path: String, file_path: String) -> AppResult<
 #[tauri::command]
 pub async fn unstage_all_changes(workspace_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["reset", "HEAD", "--"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git reset: {e}")))?;
     if !output.status.success() {
@@ -8039,18 +8144,16 @@ pub async fn unstage_all_changes(workspace_path: String) -> AppResult<()> {
 pub async fn unstage_file(workspace_path: String, file_path: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
     // Try `git restore --staged` first (Git 2.23+).
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["restore", "--staged", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git restore: {e}")))?;
     if output.status.success() {
         return Ok(());
     }
     // Fall back to `git reset HEAD -- <path>` for older git or empty repos.
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["reset", "HEAD", "--", &file_path])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git reset: {e}")))?;
     if !output.status.success() {
@@ -8082,10 +8185,9 @@ pub async fn resolve_conflict_take(
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::with_hooks(&workspace_path)
         .args(["checkout", flag, "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git checkout: {e}")))?;
     if !output.status.success() {
@@ -8094,10 +8196,9 @@ pub async fn resolve_conflict_take(
         return Err(AppError::Other(friendly_git_error(&stderr)));
     }
 
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::with_hooks(&workspace_path)
         .args(["add", "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8113,10 +8214,9 @@ pub async fn resolve_conflict_take(
 pub async fn mark_conflict_resolved(workspace_path: String, file: String) -> AppResult<()> {
     let workspace_path = expand_tilde(&workspace_path);
     let _guard = crate::git_lock::git_lock(&workspace_path).await;
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(&workspace_path)
         .args(["add", "--"])
         .arg(&file)
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git add: {e}")))?;
     if !output.status.success() {
@@ -8456,9 +8556,8 @@ pub(crate) fn commit_with_trailers(
     }
 
     // Return the new HEAD short SHA so the frontend can show a confirmation.
-    let head = std::process::Command::new("git")
+    let head = crate::own_git::own_git(workspace_path)
         .args(["rev-parse", "--short", "HEAD"])
-        .current_dir(workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to read HEAD: {e}")))?;
     Ok(String::from_utf8_lossy(&head.stdout).trim().to_string())
@@ -9376,9 +9475,8 @@ pub async fn push_branch_in(
     }
 
     // Read current branch shorthand to pass as upstream target.
-    let branch_out = std::process::Command::new("git")
+    let branch_out = crate::own_git::own_git(&workspace_path)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(&workspace_path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to read branch: {e}")))?;
     let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
@@ -10628,16 +10726,14 @@ pub(crate) fn discard_file_inner(workspace_path: &str, file_path: &str) -> AppRe
     }
 
     // Is the file tracked (exists in HEAD)?
-    let tracked = std::process::Command::new("git")
+    let tracked = crate::own_git::own_git(workspace_path)
         .args(["cat-file", "-e", &format!("HEAD:{file_path}")])
-        .current_dir(workspace_path)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if tracked {
-        let output = std::process::Command::new("git")
+        let output = crate::own_git::with_hooks(workspace_path)
             .args(["restore", "--staged", "--worktree", "--", file_path])
-            .current_dir(workspace_path)
             .output()
             .map_err(|e| AppError::Other(format!("failed to run git restore: {e}")))?;
         if !output.status.success() {
@@ -10647,9 +10743,8 @@ pub(crate) fn discard_file_inner(workspace_path: &str, file_path: &str) -> AppRe
     } else {
         // Not in HEAD. It may still be staged as a new file — drain that index
         // entry first (best-effort), then delete the worktree copy (file or dir).
-        let _ = std::process::Command::new("git")
+        let _ = crate::own_git::with_hooks(workspace_path)
             .args(["restore", "--staged", "--", file_path])
-            .current_dir(workspace_path)
             .output();
         if full.is_dir() {
             std::fs::remove_dir_all(&full)
@@ -10909,6 +11004,56 @@ pub async fn claude_home_instructions_note() -> AppResult<Option<String>> {
         .map_err(|e| AppError::Other(format!("instructions task failed: {e}")))
 }
 
+/// Direct launcher, on a crew with an unsandboxed Claude Code CLI stage:
+/// "This repo's Claude Code memory is 312 lines (31 KB), past the 200-line /
+/// 25 KB that Claude Code loads, …" (#2009), with the file's path for "Open
+/// MEMORY.md". Measures the file only; `None` when it is under the limit,
+/// missing, or auto memory is off.
+#[tauri::command]
+pub async fn auto_memory_note(workspace_path: String) -> AppResult<Option<crate::auto_memory::OverLimit>> {
+    // The stage env may need the login shell resolved; keep it off the async runtime.
+    tokio::task::spawn_blocking(move || crate::auto_memory::over_limit(std::path::Path::new(&workspace_path)))
+        .await
+        .map_err(|e| AppError::Other(format!("auto memory task failed: {e}")))
+}
+
+/// One project whose repo's auto memory is past Claude Code's load limit.
+#[derive(serde::Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAutoMemory {
+    pub project_id: String,
+    pub project_name: String,
+    #[serde(flatten)]
+    pub over: crate::auto_memory::OverLimit,
+}
+
+/// Readiness (#2009): every open project whose repo's auto memory is past
+/// Claude Code's load limit, once each repo, only while a saved crew or
+/// Routine has a Claude Code CLI stage (`readiness::wants_claude_cli`).
+#[tauri::command]
+pub async fn auto_memory_over_limit(state: State<'_, AppState>) -> AppResult<Vec<ProjectAutoMemory>> {
+    let projects: Vec<(String, String, String)> = {
+        let db = state.db.lock();
+        if !crate::readiness::wants_claude_cli(&db) {
+            return Ok(Vec::new());
+        }
+        db.list_projects()?.into_iter().map(|p| (p.0, p.1, p.2)).collect()
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut out: Vec<ProjectAutoMemory> = Vec::new();
+        for (project_id, project_name, path) in projects {
+            let Some(over) = crate::auto_memory::over_limit(std::path::Path::new(&path)) else { continue };
+            if out.iter().any(|o| o.over.path == over.path) {
+                continue;
+            }
+            out.push(ProjectAutoMemory { project_id, project_name, over });
+        }
+        out
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("auto memory task failed: {e}")))
+}
+
 /// A Run pane's Claude Code session: "Your Claude Code settings turn hooks
 /// off (disableAllHooks in ~/.claude/settings.json), so Run panes fall back
 /// to the terminal bell …" (#1778). Reads the user's settings file only;
@@ -10922,6 +11067,17 @@ pub async fn claude_user_hooks_off_note() -> AppResult<Option<String>> {
     })
     .await
     .map_err(|e| AppError::Other(format!("hooks note task failed: {e}")))
+}
+
+/// Direct launcher, on a crew with a Claude Code CLI stage: "~/.claude/settings.json
+/// isn't valid JSON (line 3): crew stages skip the whole file, …" (#1937).
+/// Reads the user's settings file only, and never quotes it; `None` when
+/// Octopush knows of nothing wrong with it.
+#[tauri::command]
+pub async fn claude_user_settings_note() -> AppResult<Option<String>> {
+    tokio::task::spawn_blocking(crate::readiness::claude_settings_note)
+        .await
+        .map_err(|e| AppError::Other(format!("settings note task failed: {e}")))
 }
 
 /// Direct launcher: the line saying Codex will skip this repo's `.codex/`
@@ -10938,6 +11094,18 @@ pub async fn codex_trust_note(workspace_path: String) -> AppResult<Option<CodexT
     })
     .await
     .map_err(|e| AppError::Other(format!("codex trust task failed: {e}")))
+}
+
+/// The MCP servers a read-only Claude Code stage in this workspace goes
+/// without (#2044): the repo's `.mcp.json` and the user's own, from Claude
+/// Code's state file. Read-only; empty when there are none or they can't be read.
+#[tauri::command]
+pub async fn claude_withheld_mcp_servers(workspace_path: String) -> AppResult<Vec<String>> {
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::cli_runner::withheld_mcp_servers_in(std::path::Path::new(&workspace_path))
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("MCP server read failed: {e}")))
 }
 
 #[derive(serde::Serialize, Clone, Debug, PartialEq)]
@@ -11002,28 +11170,63 @@ pub(crate) async fn repo_hooks_notice_in(
 ) -> AppResult<Option<RepoHooksNotice>> {
     let read = crate::repo_hooks::read_within(workspace_path.clone().into(), crate::repo_hooks::READ_BOUND);
     let Some(hooks) = read.await else { return Ok(None) };
-    let ships_nothing = checkout_ships_nothing(&db.lock(), workspace_id.as_deref(), &workspace_path);
+    let ships_nothing = checkout_ships_nothing(db, workspace_id.as_deref(), &workspace_path);
     let switches = switches.read_async().await;
     let path = std::path::PathBuf::from(&workspace_path);
     let unmarked = hooks.clone();
     let hooks = tokio::task::spawn_blocking(move || switches.mark(hooks, &path, ships_nothing)).await.unwrap_or(unmarked);
-    let db = db.lock();
-    let project_id = match workspace_id.as_deref().map(|id| db.get_workspace(id)).transpose()?.flatten() {
+    let workspace = workspace_id.as_deref().map(|id| db.lock().get_workspace(id)).transpose()?.flatten();
+    let project_id = match workspace {
         Some(ws) => Some(ws.project_id),
-        None => db.project_id_for_worktree(&workspace_path)?,
+        None => crate::workspace::project_at(db, &workspace_path)?,
     };
-    repo_hooks_notice_for(&db, hooks, project_id).map(Some)
+    repo_hooks_notice_for(&db.lock(), hooks, project_id).map(Some)
 }
 
-/// Whether the active mission of workspace `workspace_id` ships nothing, or,
-/// with no workspace named, that of any live one whose worktree is `path`.
-/// One that can't be read counts as one that does: hooks then read as on,
-/// and are asked about.
-pub(crate) fn checkout_ships_nothing(db: &crate::db::Db, workspace_id: Option<&str>, path: &str) -> bool {
-    let ships_nothing = |id: &str| crate::permissions::mission_ships_nothing(&db.active_mission_for_workspace(id));
+/// Beside a stage `launch::refuse_what_came_back` stopped (#2083): what the
+/// repo's config runs in `workspace_path`, marked off with what run `run_id`
+/// still keeps off there, read as the stage reads it, so "Run with these"
+/// approves what the stage asks for, whatever today's settings say. `None`
+/// when the run is gone or the config can't be read in full: there is
+/// nothing to approve, and the halt's reason says what to fix. Read-only.
+#[tauri::command]
+pub async fn repo_hooks_halt_notice(
+    state: State<'_, AppState>,
+    run_id: String,
+    workspace_path: String,
+) -> AppResult<Option<RepoHooksNotice>> {
+    repo_hooks_halt_notice_in(&state.db, &crate::repo_hooks::SwitchSource::this_mac(), run_id, workspace_path).await
+}
+
+/// [`repo_hooks_halt_notice`], the managed settings read from `switches`.
+pub(crate) async fn repo_hooks_halt_notice_in(
+    db: &parking_lot::Mutex<crate::db::Db>,
+    switches: &crate::repo_hooks::SwitchSource,
+    run_id: String,
+    workspace_path: String,
+) -> AppResult<Option<RepoHooksNotice>> {
+    let (workspace_id, pinned, ships_nothing) = {
+        let db = db.lock();
+        let Some(run) = db.get_run(&run_id)? else { return Ok(None) };
+        let ships_nothing = crate::orchestrator::launch::run_ships_nothing(&db, &run)?;
+        (run.workspace_id, db.run_pinned_off(&run_id)?, ships_nothing)
+    };
+    let held = pinned.held(ships_nothing, switches.managed().await.as_deref());
+    let checkout = std::path::PathBuf::from(&workspace_path);
+    let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || crate::repo_hooks::read_strict(&checkout));
+    let Ok(Some(hooks)) = read.await else { return Ok(None) };
+    let project_id = db.lock().get_workspace(&workspace_id)?.map(|ws| ws.project_id);
+    repo_hooks_notice_for(&db.lock(), hooks.turned_off(held), project_id).map(Some)
+}
+
+/// Whether a crew a person starts in workspace `workspace_id` ships nothing,
+/// or, with no workspace named, one started in the folder `path`: never, since
+/// no mission holds it (#2155, `permissions::mission_ships_nothing`). A
+/// Routine's crew asks `launch::routines_ship_nothing` instead.
+pub(crate) fn checkout_ships_nothing(db: &parking_lot::Mutex<crate::db::Db>, workspace_id: Option<&str>, path: &str) -> bool {
     match workspace_id {
-        Some(id) => ships_nothing(id),
-        None => db.live_workspaces_at(path).map_or(true, |ids| ids.iter().any(|id| ships_nothing(id))),
+        Some(id) => crate::permissions::mission_ships_nothing(&db.lock().active_mission_for_workspace(id)),
+        None => crate::ship_barrier::live_mission_ships_nothing_at(db, path),
     }
 }
 
@@ -11058,8 +11261,8 @@ pub struct RepoHooksTarget {
     pub project_name: String,
     pub source: crate::routines::HooksSource,
     pub routine_id: Option<String>,
-    /// The workspace a fixed Routine runs in: its mission says whether hooks
-    /// are turned on there (#1822).
+    /// The workspace a fixed Routine runs in: its mission says whether the
+    /// Routine's runs turn hooks on there (#1822).
     pub workspace_id: Option<String>,
     /// The version the Routine's last fire read in its checkout and skipped
     /// on, while it still isn't approved: shown instead of the preview, so
@@ -11227,14 +11430,14 @@ pub(crate) async fn unapproved_repo_hooks_in(
 ) -> AppResult<RepoHooksReview> {
     let targets = repo_hooks_targets(&db.lock(), project_ids)?;
     let read = read_repo_hooks_targets(targets).await;
-    let ships_nothing: Vec<bool> = {
-        let db = db.lock();
-        let of = |t: &RepoHooksTarget| match &t.source {
-            crate::routines::HooksSource::Checkout(path) => checkout_ships_nothing(&db, t.workspace_id.as_deref(), path),
-            crate::routines::HooksSource::Commit { .. } => false,
-        };
-        read.iter().map(|(t, _)| of(t)).collect()
+    // As each one's crew would meet it: a Routine's in its fixed workspace is
+    // held by that workspace's mission, a person's by none (#2155).
+    let ships_nothing = |t: &RepoHooksTarget| match (&t.source, &t.routine_id, &t.workspace_id) {
+        (crate::routines::HooksSource::Commit { .. }, ..) => false,
+        (_, Some(_), Some(ws)) => crate::orchestrator::launch::routines_ship_nothing(&db.lock(), ws),
+        (crate::routines::HooksSource::Checkout(path), ..) => checkout_ships_nothing(db, t.workspace_id.as_deref(), path),
     };
+    let ships_nothing: Vec<bool> = read.iter().map(|(t, _)| ships_nothing(t)).collect();
     let switches = switches.read_async().await;
     let unmarked = read.clone();
     let marked = tokio::task::spawn_blocking(move || {
@@ -11350,8 +11553,11 @@ pub async fn readiness_check(
     let login = crate::claude_login::load(&state.db.lock()).ok().flatten().map(|l| l.expires_at);
     // The Codex CLI row only when a saved crew or Routine runs a Codex stage.
     let want_codex = crate::readiness::wants_codex(&state.db.lock());
+    // The Claude Code settings row only when one runs a Claude Code CLI stage (#1937).
+    let want_claude_settings = crate::readiness::wants_claude_cli(&state.db.lock());
     let ask_claude = ask_claude.unwrap_or(false);
-    let (checks, probed) = tokio::task::spawn_blocking(move || crate::readiness::run_all(login, ask_claude, want_codex))
+    let (checks, probed) =
+        tokio::task::spawn_blocking(move || crate::readiness::run_all(login, ask_claude, want_codex, want_claude_settings))
         .await
         .map_err(|e| AppError::Other(format!("readiness task failed: {e}")))?;
     // Signed in with a date: stored. Signed out: the stored end is cleared,

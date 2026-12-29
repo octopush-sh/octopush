@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ipc, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type HooksOff, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
+import { ipc, type AutoMemoryOverLimit, type ClaudeCliVersion, type ClaudeModelFloorNote, type CodexTrustNote, type Effort, type HooksOff, type PipelineStage, type PipelineWithStages, type RepoCrew, type RepoHooksNotice, type RunEstimate, type StageSubstrate } from "../lib/ipc";
 import {
   REPO_HOOKS_CHANGED_LINE, RUN_WITH_THESE, repoHooksApproval, repoHooksApprovedLine, repoHooksApproves, repoHooksCutLine, repoHooksIncompleteLine,
   repoHooksKeptOff, repoHooksLine, repoHooksOffLine, repoHooksOffRows, repoHooksOffTitle, repoHooksRows, runWithTheseTitle, SKILL_SHELL_OFF_LABEL, SKILL_SHELL_OFF_NOTE, WONT_LOAD_LINE,
@@ -10,6 +10,7 @@ import { dragHasFiles, openDroppedCrew } from "../lib/crew";
 import { useCrewImportStore } from "../stores/crewImportStore";
 import {
   CLAUDE_UPDATE_REASON, claudeSecurityLabel, claudeUpdateLabel, codexCommitNote, codexReadOnlySandboxNote, crewClaudeModels, missionRunsSandboxed, crewUsesClaudeCode, crewUsesCodex, loadClaudeCliVersion, modelFloorLabel,
+  withheldMcpLine,
 } from "../lib/claudeCli";
 import { usePipelineStore } from "../stores/pipelineStore";
 import { useRolesStore } from "../stores/rolesStore";
@@ -28,6 +29,7 @@ import { blockingRetirement, crewModels, crewRetirements, platformName } from ".
 import { useModelRetirements } from "../hooks/useModelRetirements";
 import { CrewSuggestionLine } from "./direct/CrewSuggestionLine";
 import { pinEffortDraft } from "../lib/claudeDefaultEffort";
+import { crewChangedLine, saveCrewEdit } from "../lib/crewEdit";
 import { GithubIssuePicker } from "./GithubIssuePicker";
 import { composeIssueTask } from "../lib/shipIssue";
 import { pushToast } from "./Toasts";
@@ -64,6 +66,8 @@ interface Props {
   workspacePath: string;
   defaultTask: string;
   linkedIssueKey?: string | null;
+  /** Whether Direct is on screen: its canvas stays mounted behind the other modes. */
+  active?: boolean;
   onBegin: (
     pipelineId: string,
     task: string,
@@ -78,6 +82,8 @@ interface Props {
   ) => void;
   executingRun: boolean;
   onEditPipeline: (pipelineId: string | null) => void;
+  /** Open an absolute path in Review's editor ("Open MEMORY.md", #2009). */
+  onOpenFile?: (path: string) => void;
 }
 
 /** A budget is a positive finite dollar amount; anything else means "no budget". */
@@ -104,7 +110,7 @@ function runsTone(used: number, limit: number | null): string {
  * lands on "Begin the run" only when brief + ensemble + quota + concurrency
  * are all satisfied; until then the CTA is a ghost.
  */
-export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, onBegin, executingRun, onEditPipeline }: Props) {
+export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedIssueKey = null, active = true, onBegin, executingRun, onEditPipeline, onOpenFile }: Props) {
   // The First build crew runs only as a new project's first build (#1318).
   const allPipelines = usePipelineStore((s) => s.pipelines);
   const pipelines = useMemo(() => launchablePipelines(allPipelines), [allPipelines]);
@@ -228,32 +234,23 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   );
 
   // Pin the level Claude Code starts a stage at (#1895): saved like a
-  // builder edit; a builtin is forked and the launcher follows the fork. A
-  // save writes every stage, so the crew is read again first: if it was saved
-  // elsewhere meanwhile (octopush-mcp), the stage the person saw is gone (a
-  // save gives every stage a new id) and nothing is written over it.
+  // builder edit; a builtin is forked and the launcher follows the fork.
+  // `saveCrewEdit` writes nothing over a crew saved elsewhere meanwhile.
   // The crew editor stays open on the copy, on the stage that was pinned.
   const [pinnedCopy, setPinnedCopy] = useState<{ id: string; of: string } | null>(null);
   const pinStageEffort = async (stage: PipelineStage, level: Effort): Promise<boolean> => {
     const crewId = stage.pipelineId;
-    try {
-      await usePipelineStore.getState().load();
-      const { pipelines: now, error: unread, save } = usePipelineStore.getState();
-      if (unread) throw new Error(unread);
-      const crew = now.find((p) => p.pipeline.id === crewId);
-      if (!crew?.stages.some((s) => s.id === stage.id)) throw new Error("This crew changed since the launcher read it. Check it and pin again.");
-      const saved = await save(pinEffortDraft(crew, stage.position, level));
-      if (saved !== crewId) setPinnedCopy({ id: saved, of: crewId });
-      setSelectedId((current) => (current === crewId ? saved : current));
-      return true;
-    } catch (e) {
-      pushToast({
-        level: "error",
-        title: "Couldn't pin this stage's effort",
-        body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
-      });
+    const words = { title: "Couldn't pin this stage's effort", again: "pin again" };
+    const loadedCrew = allPipelines.find((p) => p.pipeline.id === crewId);
+    if (!loadedCrew?.stages.some((s) => s.id === stage.id)) {
+      pushToast({ level: "error", title: words.title, body: crewChangedLine(words.again) });
       return false;
     }
+    const saved = await saveCrewEdit(loadedCrew, (crew) => pinEffortDraft(crew, stage.position, level), words);
+    if (saved === null) return false;
+    if (saved !== crewId) setPinnedCopy({ id: saved, of: crewId });
+    setSelectedId((current) => (current === crewId ? saved : current));
+    return true;
   };
 
   // Crews committed under .octopush/crews/, re-read each time the launcher opens.
@@ -357,6 +354,43 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
       .catch(() => {});
     return () => { alive = false; };
   }, [usesClaudeCode, cli?.version]);
+  // The repo's Claude Code auto memory, shared by every worktree and crew of
+  // it, past the 200 lines / 25 KB Claude Code loads (#2009). A sandboxed
+  // stage runs with auto memory off, so only an unsandboxed one hears of it.
+  const memorySandboxed = missionRunsSandboxed(execIsolation);
+  const [autoMemory, setAutoMemory] = useState<AutoMemoryOverLimit | null>(null);
+  useEffect(() => {
+    setAutoMemory(null);
+    if (!usesClaudeCode || memorySandboxed || !workspacePath) return;
+    let alive = true;
+    ipc.autoMemoryNote(workspacePath)
+      .then((n) => { if (alive) setAutoMemory(n); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode, memorySandboxed, workspacePath]);
+  // The user's own ~/.claude/settings.json that a crew stage's claude -p
+  // would skip without a word (#1937): amber, since its rules and hooks are
+  // gone, but the run can still begin. The file is fixed outside Octopush, so
+  // it is read again each time the launcher is shown or the window gets the
+  // focus; the line stays as it is until the answer comes.
+  const [userSettingsLine, setUserSettingsLine] = useState<string | null>(null);
+  useEffect(() => {
+    if (!usesClaudeCode) setUserSettingsLine(null);
+    if (!usesClaudeCode || !active) return;
+    let asked = 0;
+    const read = () => {
+      const mine = ++asked;
+      ipc.claudeUserSettingsNote()
+        .then((n) => { if (mine === asked) setUserSettingsLine(n); })
+        .catch(() => {});
+    };
+    read();
+    window.addEventListener("focus", read);
+    return () => {
+      asked = -1;
+      window.removeEventListener("focus", read);
+    };
+  }, [usesClaudeCode, active]);
   // A Codex stage in a repo whose .codex/ config Codex will skip, because the
   // project isn't trusted in Codex. Octopush never trusts it for the user.
   const usesCodex = !!selected && crewUsesCodex(effectiveStages, overrides);
@@ -383,6 +417,18 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     return () => { alive = false; };
     // Its mission can turn hooks on (one that ships nothing, #1822).
   }, [usesClaudeCode, workspacePath, workspaceId, missionIntent, gitIsolation]);
+  // The MCP servers a read-only Claude Code stage goes without (#2044).
+  const [mcpServers, setMcpServers] = useState<string[]>([]);
+  useEffect(() => {
+    setMcpServers([]);
+    if (!usesClaudeCode || !workspacePath) return;
+    let alive = true;
+    Promise.resolve()
+      .then(() => ipc.claudeWithheldMcpServers(workspacePath))
+      .then((s) => { if (alive) setMcpServers(s ?? []); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [usesClaudeCode, workspacePath]);
   // "Run with these" (#1596): approving this version quiets the note to one
   // line until the hooks change. Begin the run never waits on it.
   const hooksApproval = repoHooks ? repoHooksApproval(repoHooks) : "none";
@@ -433,7 +479,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
     if (!selected) return;
     setPlanAutoResume(selected.pipeline.id, on).catch(() => {});
   };
-  const sandboxed = missionRunsSandboxed(execIsolation, gitIsolation);
+  const sandboxed = missionRunsSandboxed(execIsolation);
   const hooksLine = repoHooks ? repoHooksLine(repoHooks, sandboxed) : "";
   const hooksCut = repoHooks && repoHooksCutLine(repoHooks) ? (
     <p data-testid="launcher-repo-hooks-cut" className="m-0 mt-1 break-words text-[12.5px] leading-[1.5] text-octo-warning">
@@ -445,7 +491,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
   // A read-only Codex stage in a sandboxed (or readonly) mission is refused
   // at launch: Codex's own read-only sandbox can't run inside Octopush's.
   const codexReadOnlyLine = selected
-    ? codexReadOnlySandboxNote(effectiveStages, overrides, roles, execIsolation, gitIsolation)
+    ? codexReadOnlySandboxNote(effectiveStages, overrides, roles, execIsolation)
     : null;
 
   const estimateRange = estimate ? estimateRangeText(estimate) : "";
@@ -805,6 +851,40 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                 <span className="min-w-0 break-words">{homeInstructionsLine}</span>
               </p>
             )}
+            {autoMemory && (
+              <div data-tour="direct-launcher-auto-memory" data-testid="launcher-auto-memory" className="octo-rise-in flex items-start gap-2 px-1">
+                <AlertTriangle size={14} aria-hidden className="mt-0.5 shrink-0 text-octo-warning" />
+                <div className="min-w-0">
+                  <p className="m-0 octo-tabular text-[12.5px] leading-[1.5] text-octo-warning">{autoMemory.line}</p>
+                  <p className="m-0 text-[12px] leading-[1.5] text-octo-sage">
+                    Every workspace and crew of this repo adds to it. Octopush only measures it. The run can still begin.
+                  </p>
+                  {onOpenFile && (
+                    <Button
+                      variant="quiet"
+                      size="sm"
+                      tour={tourId("direct-launcher-auto-memory-open")}
+                      title={`Open ${autoMemory.path} in Review's editor to trim it`}
+                      onClick={() => onOpenFile(autoMemory.path)}
+                      className="-ml-2 mt-0.5"
+                    >
+                      Open MEMORY.md
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+            {userSettingsLine && (
+              <p
+                data-tour="direct-launcher-user-settings"
+                data-testid="launcher-claude-user-settings"
+                title="This crew's Claude Code stages may run without your own Claude Code settings. The run can still begin."
+                className={`octo-rise-in ${NOTE} text-octo-warning`}
+              >
+                <AlertTriangle size={14} aria-hidden className="mt-px shrink-0" />
+                <span className="min-w-0 break-words">{userSettingsLine}</span>
+              </p>
+            )}
             <RetiringModelLine
               key={`retiring-${selected.pipeline.id}`}
               pipeline={selected}
@@ -1104,6 +1184,7 @@ export function PipelineSetup({ workspaceId, workspacePath, defaultTask, linkedI
                   overrides={overrides}
                   onOverride={(position, model) => setOverrides((prev) => ({ ...prev, [position]: model }))}
                   pin={{ savedStages: selected.stages, save: pinStageEffort }}
+                  mcpWithheld={(s, model) => withheldMcpLine(s, model, roles, mcpServers)}
                 />
                 {connectionLine && (
                   <p className="octo-fade-in m-0 mt-2 px-0.5 font-mono text-[11px] text-octo-mute" data-tour="direct-launcher-connection">

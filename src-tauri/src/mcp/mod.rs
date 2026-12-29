@@ -552,19 +552,79 @@ fn redact_group(line: &str, re: &regex::Regex, group: usize) -> String {
 /// secret-ish names. A best effort for text shown on screen: a secret in a
 /// shape none of these covers can still get through.
 pub(crate) fn redact_output_line(line: &str, known: &[crate::secret_scan::KnownSecret]) -> String {
+    redact_line_of(line, known, None)
+}
+
+/// [`redact_output_line`], for a command's output when `scripts` is `Some`
+/// (`redact_command_output`).
+fn redact_line_of(line: &str, known: &[crate::secret_scan::KnownSecret], scripts: Option<&[String]>) -> String {
     use crate::secret_scan::REDACTED;
     let line = crate::secret_scan::redact_line(line, known);
-    let line = AUTH_CODE.replace_all(&line, format!("code={REDACTED}")).into_owned();
+    let line = AUTH_CODE
+        .replace_all(&line, |c: &regex::Captures| {
+            if scripts.is_some() && short_number(&c[1]) {
+                c[0].to_string()
+            } else {
+                format!("code={REDACTED}")
+            }
+        })
+        .into_owned();
     let line = redact_matching(&line, &BASIC_AUTH, |c| c.get(1).filter(|m| looks_base64(m.as_str())));
     let line = BARE_JWT.replace_all(&line, REDACTED).into_owned();
     let line = redact_group(&line, &QUOTED_SECRET, 1);
     redact_matching(&line, &SECRET_HEADER, |c| {
-        let name = c.get(1)?.as_str().to_ascii_lowercase();
-        if name.ends_with("error") || name.ends_with("exception") {
+        let name = c.get(1)?.as_str();
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with("error") || lower.ends_with("exception") {
             return None;
         }
-        c.get(2)
+        let value = c.get(2)?;
+        // `fetch-token: jq is not installed`: the script's own name before a
+        // message, not a header before a value.
+        let own_name = scripts.is_some_and(|scripts| scripts.iter().any(|s| s == name));
+        if own_name && value.as_str().trim().contains(char::is_whitespace) {
+            return None;
+        }
+        Some(value)
     })
+}
+
+/// A number too short to be a one-time code: an HTTP status or an exit code
+/// (`status code=403`).
+fn short_number(v: &str) -> bool {
+    (1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The names a command's own scripts may lead a line with (`$(basename $0):`):
+/// each word of `command` that could name a program, as its file name without
+/// a directory or an extension (`./scripts/fetch-token.sh` → `fetch-token`).
+/// Flags, assignments and expansions are left out.
+pub(crate) fn script_names(command: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let words = command.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '"' | '\'' | '`'));
+    for word in words {
+        if word.starts_with('-') || word.contains(['=', '$', ':']) {
+            continue;
+        }
+        let file = word.rsplit('/').next().unwrap_or_default();
+        let stem = file.split('.').next().unwrap_or_default();
+        let named = stem.chars().any(|c| c.is_ascii_alphabetic())
+            && stem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if named && !names.iter().any(|n| n == stem) {
+            names.push(stem.to_string());
+        }
+    }
+    names
+}
+
+/// What a command printed, redacted as [`redact_text`] does, with two causes
+/// it would hide left readable (#2000): a short number after `code=` (`status
+/// code=403`), and a message a script leads with its own name, one of
+/// `scripts` ([`script_names`]), where a header would carry a value
+/// (`fetch-token: jq is not installed`). A lone value after that name is
+/// still redacted.
+pub(crate) fn redact_command_output(text: &str, scripts: &[String]) -> String {
+    text.lines().map(|l| redact_line_of(l, &[], Some(scripts))).collect::<Vec<_>>().join("\n")
 }
 
 /// `line` with the span `pick` chooses in each match of `re` (if any)
@@ -3186,6 +3246,25 @@ done
         };
         let text = redact_text("production at internal-mcp.corp.example.com with a8f3k29dk3m4n5b6v7c8x9", &known_secrets(&cfg));
         assert_eq!(text, "production at internal-mcp.corp.example.com with [redacted]");
+    }
+
+    /// A command's output keeps the harmless causes `redact_text` would hide
+    /// (#2000), and everything else that looks like a secret.
+    #[test]
+    fn command_output_keeps_status_codes_and_the_scripts_own_name() {
+        let scripts = script_names("./scripts/fetch-token.sh --verbose && API_KEY=$K jq -r .token out.json");
+        assert_eq!(scripts, ["fetch-token", "jq", "out"]);
+        let shown = |text: &str| redact_command_output(text, &scripts);
+        assert_eq!(shown("status code=403"), "status code=403");
+        assert_eq!(shown("fetch-token: jq is not installed"), "fetch-token: jq is not installed");
+        // Still redacted: a long or a lettered code, a lone value after the
+        // script's name, and a header that isn't the script's.
+        assert_eq!(shown("code=123456 code=4f2a"), "code=[redacted] code=[redacted]");
+        assert_eq!(shown("fetch-token: a8f3k29dk3m4n5b6"), "fetch-token: [redacted]");
+        assert_eq!(shown("x-auth-token: jq is not installed"), "x-auth-token: [redacted]");
+        // Other output is redacted as before.
+        assert_eq!(redact_text("status code=403", &[]), "status code=[redacted]");
+        assert_eq!(redact_text("fetch-token: jq is not installed", &[]), "fetch-token: [redacted]");
     }
 
     #[test]

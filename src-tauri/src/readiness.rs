@@ -41,7 +41,7 @@ pub enum CheckStatus {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadinessCheck {
-    /// `claude` | `auth` | `codex` | `git` | `gh` | `disk` | `ollama`.
+    /// `claude` | `auth` | `claude-settings` | `codex` | `git` | `gh` | `disk` | `ollama`.
     pub id: String,
     pub label: String,
     pub status: CheckStatus,
@@ -705,27 +705,112 @@ pub fn stage_runs_codex(substrate: &str, model: &str) -> bool {
     matches!(AgentSubstrate::from_db(substrate), Some(AgentSubstrate::Cli)) && dialect_for_model(model) == CliDialect::Codex
 }
 
+/// Whether a stage with this substrate and model runs `claude -p`.
+pub fn stage_runs_claude_cli(substrate: &str, model: &str) -> bool {
+    use crate::orchestrator::cli_runner::{dialect_for_model, CliDialect};
+    use crate::orchestrator::AgentSubstrate;
+    matches!(AgentSubstrate::from_db(substrate), Some(AgentSubstrate::Cli)) && dialect_for_model(model) == CliDialect::Claude
+}
+
+/// Whether a run of this pipeline, with a Routine's per-position model
+/// `overrides` (none for a plain crew), has a stage `runs` says yes to: its
+/// model, overridden or not, or its escalation model.
+fn pipeline_runs(stages: &[crate::db::PipelineStageRow], overrides: &[(i64, String)], runs: fn(&str, &str) -> bool) -> bool {
+    stages.iter().any(|s| {
+        let model = overrides.iter().find(|(pos, _)| *pos == s.position).map_or(s.agent_model.as_str(), |(_, m)| m.as_str());
+        runs(&s.substrate, model) || s.escalate_model.as_deref().is_some_and(|m| runs(&s.substrate, m))
+    })
+}
+
 /// Whether a run of this pipeline, with a Routine's per-position model
 /// `overrides` (none for a plain crew), has a Codex CLI stage: its model,
 /// overridden or not, or its escalation model.
 pub fn pipeline_runs_codex(stages: &[crate::db::PipelineStageRow], overrides: &[(i64, String)]) -> bool {
-    stages.iter().any(|s| {
-        let model = overrides.iter().find(|(pos, _)| *pos == s.position).map_or(s.agent_model.as_str(), |(_, m)| m.as_str());
-        stage_runs_codex(&s.substrate, model) || s.escalate_model.as_deref().is_some_and(|m| stage_runs_codex(&s.substrate, m))
-    })
+    pipeline_runs(stages, overrides, stage_runs_codex)
+}
+
+/// [`pipeline_runs_codex`] for a Claude Code CLI stage.
+pub fn pipeline_runs_claude_cli(stages: &[crate::db::PipelineStageRow], overrides: &[(i64, String)]) -> bool {
+    pipeline_runs(stages, overrides, stage_runs_claude_cli)
+}
+
+/// Whether a saved pipeline, or a Routine with its model overrides, has a
+/// stage `runs` says yes to. A db error says no.
+fn library_runs(db: &crate::db::Db, runs: fn(&str, &str) -> bool) -> bool {
+    let crews = db.list_pipelines().unwrap_or_default();
+    let routines = db.list_routines().unwrap_or_default();
+    let stages = |id: &str| db.get_pipeline_stages(id).unwrap_or_default();
+    crews.iter().any(|p| pipeline_runs(&stages(&p.id), &[], runs))
+        || routines.iter().any(|r| {
+            let overrides = crate::routines::parse_stage_overrides(r.stage_overrides.as_deref());
+            !overrides.is_empty() && pipeline_runs(&stages(&r.pipeline_id), &overrides, runs)
+        })
 }
 
 /// Whether the Codex CLI row shows: a saved pipeline, or a Routine with its
 /// model overrides, has a Codex CLI stage. A db error hides the row.
 pub fn wants_codex(db: &crate::db::Db) -> bool {
-    let crews = db.list_pipelines().unwrap_or_default();
-    let routines = db.list_routines().unwrap_or_default();
-    let stages = |id: &str| db.get_pipeline_stages(id).unwrap_or_default();
-    crews.iter().any(|p| pipeline_runs_codex(&stages(&p.id), &[]))
-        || routines.iter().any(|r| {
-            let overrides = crate::routines::parse_stage_overrides(r.stage_overrides.as_deref());
-            !overrides.is_empty() && pipeline_runs_codex(&stages(&r.pipeline_id), &overrides)
-        })
+    library_runs(db, stage_runs_codex)
+}
+
+/// Whether the Claude Code settings row and the auto memory rows (#2009)
+/// show: a saved pipeline, or a Routine with its model overrides, has a
+/// Claude Code CLI stage. A db error hides them.
+pub fn wants_claude_cli(db: &crate::db::Db) -> bool {
+    library_runs(db, stage_runs_claude_cli)
+}
+
+pub const CLAUDE_DOCTOR: &str = "claude doctor";
+
+/// The Claude Code settings row (#1937): the user's own settings file
+/// (`settings`, shown as `shown`) won't load in a crew stage's `claude -p`,
+/// which skips a broken one without a word, or Octopush can't tell. None when
+/// it isn't there, is empty, or parses: Claude Code also skips a file with a
+/// value of the wrong type, which isn't looked at here, so the row never says
+/// that it loads. Never quotes the file, only where its JSON breaks. Pure.
+pub fn claude_settings_check(settings: &crate::repo_hooks::UserSettings, shown: &str) -> Option<ReadinessCheck> {
+    use crate::repo_hooks::UserSettings;
+    const ID: &str = "claude-settings";
+    const LABEL: &str = "Claude Code settings";
+    const LOST: &str = "crew stages skip the whole file, so its permission rules, hooks and sandbox settings don't apply. \
+         Run claude doctor to see what it dropped.";
+    let warn = |value: &str, fix: String| Some(ReadinessCheck::not_ok(ID, LABEL, CheckStatus::Warn, value, &fix, Some(CLAUDE_DOCTOR)));
+    match settings {
+        UserSettings::Absent | UserSettings::Loaded(_) => None,
+        UserSettings::Broken { line: Some(line) } => {
+            warn(&format!("Not valid JSON · line {line}"), format!("{shown} isn't valid JSON (line {line}): {LOST}"))
+        }
+        UserSettings::Broken { line: None } => warn("Not a JSON object", format!("{shown} isn't a JSON object: {LOST}")),
+        UserSettings::Unread(why) => warn(
+            "Couldn't read it",
+            format!(
+                "{shown} {why}, so Octopush can't tell whether crew stages load its permission rules, hooks and sandbox settings. \
+                 Run claude doctor to see what Claude Code makes of it."
+            ),
+        ),
+    }
+}
+
+/// [`claude_settings_check`] for this Mac's settings file: `settings.json` in
+/// the `CLAUDE_CONFIG_DIR` the stages get, else in `~/.claude`. None when that
+/// variable is a relative path, which names another file in each worktree.
+/// Read-only. Blocking (it may need the login shell's `CLAUDE_CONFIG_DIR`).
+pub fn claude_settings_row() -> Option<ReadinessCheck> {
+    let raw = crate::orchestrator::cli_runner::stage_env_value("CLAUDE_CONFIG_DIR");
+    claude_settings_row_in(raw.as_deref(), &dirs::home_dir()?)
+}
+
+/// [`claude_settings_row`] with `CLAUDE_CONFIG_DIR` set to `raw`, in `home`.
+fn claude_settings_row_in(raw: Option<&str>, home: &std::path::Path) -> Option<ReadinessCheck> {
+    let path = crate::repo_hooks::user_settings_file(raw, home)?;
+    let shown = crate::repo_hooks::shown(&crate::agent_adapter::home_shortened(&path, Some(home)));
+    claude_settings_check(&crate::repo_hooks::user_settings_at(&path), &shown)
+}
+
+/// The Direct launcher's amber line for a crew with a Claude Code CLI stage:
+/// the Claude Code settings row's fix. Blocking.
+pub fn claude_settings_note() -> Option<String> {
+    claude_settings_row().and_then(|c| c.fix)
 }
 
 /// `codex` on the login-shell PATH (`found`), what `codex login status`
@@ -937,8 +1022,9 @@ pub fn auth_row(has_anthropic_key: bool, probed: ClaudeLoginProbe, stored: Optio
 /// stored claude.ai sign-in end (`claude_login`). `ask_claude` runs
 /// `claude auth status` too: only on an explicit Check again, since whether
 /// it contacts the network isn't known; `codex login status` likewise.
-/// `want_codex` ([`wants_codex`]) adds the Codex CLI row.
-pub fn run_all(stored_login: Option<i64>, ask_claude: bool, want_codex: bool) -> (Vec<ReadinessCheck>, ClaudeLoginProbe) {
+/// `want_codex` ([`wants_codex`]) adds the Codex CLI row, and
+/// `want_claude_settings` ([`wants_claude_cli`]) the Claude Code settings row.
+pub fn run_all(stored_login: Option<i64>, ask_claude: bool, want_codex: bool, want_claude_settings: bool) -> (Vec<ReadinessCheck>, ClaudeLoginProbe) {
     let login = ask_claude.then(|| std::thread::spawn(crate::agent_adapter::probe_claude_login));
     let codex = want_codex.then(|| {
         std::thread::spawn(move || {
@@ -975,6 +1061,7 @@ pub fn run_all(stored_login: Option<i64>, ask_claude: bool, want_codex: bool) ->
         let thinking_notice = crate::agent_adapter::sonnet_thinking_note();
         (ReadinessCheck { notice, hooks_notice, gateway_notice, thinking_notice, ..row }, version)
     });
+    let settings = want_claude_settings.then(|| std::thread::spawn(claude_settings_row));
     let git = std::thread::spawn(|| git_check(run_probe(local_command("git", &["--version"]), CHECK_TIMEOUT)));
     let gh = std::thread::spawn(|| {
         let cmd = local_command("gh", &GH_PROBE_ARGS).map(|mut c| {
@@ -999,6 +1086,9 @@ pub fn run_all(stored_login: Option<i64>, ask_claude: bool, want_codex: bool) ->
             cli_version.as_deref(),
         ),
     ];
+    if let Some(t) = settings {
+        checks.extend(t.join().unwrap_or_else(|_| Some(lost("claude-settings", "Claude Code settings"))));
+    }
     checks.extend(codex.map(|t| t.join().unwrap_or_else(|_| lost("codex", "Codex CLI"))));
     checks.extend([
         git.join().unwrap_or_else(|_| lost("git", "git")),
@@ -1585,6 +1675,156 @@ mod tests {
         assert!(!wants_codex(&db));
         db.save_pipeline(None, "Codex build", "d", &[draft("cli", "gpt-6.1-terra")]).unwrap();
         assert!(wants_codex(&db));
+    }
+
+    #[test]
+    fn a_saved_claude_cli_crew_adds_the_settings_row() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = crate::db::Db::open(tmp.path()).unwrap();
+        assert!(!wants_claude_cli(&db), "no crew yet");
+        let draft = |substrate: &str, model: &str| crate::db::StageDraft {
+            role: "plan".into(), agent_model: model.into(), substrate: substrate.into(),
+            checkpoint: false, loop_target_position: None, loop_max_iterations: 0,
+            loop_mode: None, max_iterations: 25, pos_x: None, pos_y: None,
+            parents: vec![], tools: None, custom_name: None, instructions: None,
+            effort: None, escalate_model: None, escalate_effort: None, mcp_servers: vec![], parallel_safe: false,
+        };
+        db.save_pipeline(None, "API only", "d", &[draft("api", "claude-sonnet-5-5")]).unwrap();
+        assert!(!wants_claude_cli(&db), "an API stage never runs claude -p");
+        db.save_pipeline(None, "Codex build", "d", &[draft("cli", "gpt-6.1-terra")]).unwrap();
+        assert!(!wants_claude_cli(&db));
+        db.save_pipeline(None, "Claude build", "d", &[draft("cli", "claude-sonnet-5-5")]).unwrap();
+        assert!(wants_claude_cli(&db));
+    }
+
+    #[test]
+    fn pipeline_runs_claude_cli_counts_escalations_and_overrides() {
+        assert!(stage_runs_claude_cli("cli", "sonnet"));
+        assert!(!stage_runs_claude_cli("cli", "gpt-5-codex"));
+        assert!(!pipeline_runs_claude_cli(&[stage(0, "cli", "gpt-6.1-terra", None)], &[]));
+        assert!(pipeline_runs_claude_cli(&[stage(0, "cli", "gpt-6.1-terra", Some("claude-opus-5-5"))], &[]));
+        let over = vec![(0, "claude-sonnet-5-5".to_string())];
+        assert!(pipeline_runs_claude_cli(&[stage(0, "cli", "gpt-6.1-terra", None)], &over));
+        assert!(!pipeline_runs_claude_cli(&[stage(0, "api", "claude-sonnet-5-5", None)], &[]));
+    }
+
+    /// #1937: what the Claude Code settings row says of the user's own
+    /// settings file, read from disk and never quoted.
+    #[test]
+    fn claude_settings_row_names_a_broken_file_by_its_line_only() {
+        use crate::repo_hooks::{user_settings_at, UserSettings};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let row = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            claude_settings_check(&user_settings_at(&file), "~/.claude/settings.json")
+        };
+
+        // Missing or empty: no row.
+        assert_eq!(claude_settings_check(&user_settings_at(&file), "~/.claude/settings.json"), None);
+        assert_eq!(row(""), None);
+        assert_eq!(row("\u{feff}  \n"), None);
+
+        // A JSON object: no row, a byte order mark before it or not. Nor for
+        // one with a value of the wrong type, which `claude -p` skips whole
+        // too: nothing says that it loads.
+        for text in [
+            r#"{"permissions": {"deny": ["Read(./.env)"]}}"#,
+            "\u{feff}{\"model\": \"sonnet\"}",
+            r#"{"permissions": {"deny": "Read(./.env)"}}"#,
+            r#"{"model": 5}"#,
+            r#"{"hooks": 5}"#,
+        ] {
+            assert_eq!(row(text), None, "{text}");
+        }
+
+        // A trailing comma: skipped whole, named by its line, never quoted.
+        let comma = row("{\n  \"permissions\": {\"deny\": [\"Read(./.env)\"]},\n  \"model\": \"sk-secret-value\",\n}\n").unwrap();
+        assert_eq!((comma.id.as_str(), comma.label.as_str()), ("claude-settings", "Claude Code settings"));
+        assert_eq!((comma.status, comma.value.as_str()), (CheckStatus::Warn, "Not valid JSON · line 4"));
+        assert_eq!(
+            comma.fix.as_deref(),
+            Some(
+                "~/.claude/settings.json isn't valid JSON (line 4): crew stages skip the whole file, so its permission rules, \
+                 hooks and sandbox settings don't apply. Run claude doctor to see what it dropped."
+            )
+        );
+        assert_eq!(comma.command.as_deref(), Some(CLAUDE_DOCTOR));
+        assert!(!format!("{comma:?}").contains("sk-secret-value") && !format!("{comma:?}").contains(".env"), "{comma:?}");
+
+        // A JSON array isn't an object.
+        let array = row(r#"["Read(./.env)"]"#).unwrap();
+        assert_eq!((array.status, array.value.as_str()), (CheckStatus::Warn, "Not a JSON object"));
+        assert!(array.fix.as_deref().unwrap().starts_with("~/.claude/settings.json isn't a JSON object: crew stages skip"));
+
+        // JSON that Claude Code loads and this parser refuses is unknown, not
+        // broken; the same with a comma too many is broken.
+        let deep = format!("{{\"a\":\n{}{}}}", "[".repeat(200), "]".repeat(200));
+        for text in ["{\n\"a\": 1e999}", "{\n\"a\": \"\\ud800\"}", "\u{feff}{\n\"a\": \"\\udc00x\"}", &deep] {
+            let odd = row(text).unwrap();
+            assert_eq!((odd.status, odd.value.as_str()), (CheckStatus::Warn, "Couldn't read it"), "{text}");
+            assert_eq!(
+                odd.fix.as_deref(),
+                Some(
+                    "~/.claude/settings.json is valid JSON with a value Octopush can't read (line 2), so Octopush can't tell whether \
+                     crew stages load its permission rules, hooks and sandbox settings. Run claude doctor to see what Claude Code makes of it."
+                ),
+                "{text}"
+            );
+            let broken = row(&format!("{},}}", &text[..text.len() - 1])).unwrap();
+            assert_eq!(broken.value, "Not valid JSON · line 2", "{text}");
+        }
+
+        // One that can't be read is unknown, never ok.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(matches!(user_settings_at(&file), UserSettings::Unread(_)));
+        let unread = claude_settings_check(&user_settings_at(&file), "~/.claude/settings.json").unwrap();
+        assert_eq!((unread.status, unread.value.as_str()), (CheckStatus::Warn, "Couldn't read it"));
+        assert!(unread.fix.as_deref().unwrap().starts_with("~/.claude/settings.json isn't a file, so Octopush can't tell"), "{unread:?}");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, vec![b' '; 1024 * 1024 + 1]).unwrap();
+        assert_eq!(user_settings_at(&file), UserSettings::Unread("is over 1 MB".into()));
+        std::fs::write(&file, [0xff, 0xfe, b'{', b'}']).unwrap();
+        assert_eq!(user_settings_at(&file), UserSettings::Unread("isn't valid UTF-8".into()));
+    }
+
+    /// #1937: the row and the launcher's line read `settings.json` in the
+    /// `CLAUDE_CONFIG_DIR` the stages get, and only read it.
+    #[test]
+    fn claude_settings_row_follows_claude_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("claude-work");
+        std::fs::create_dir(&config).unwrap();
+        let file = config.join("settings.json");
+        let config = config.to_string_lossy().to_string();
+        crate::orchestrator::cli_runner::with_login_shell_env(&[("CLAUDE_CONFIG_DIR", &config)], || {
+            assert_eq!(claude_settings_row(), None, "no file there");
+            std::fs::write(&file, "{\"model\": \"sonnet\",}").unwrap();
+            let row = claude_settings_row().unwrap();
+            assert_eq!((row.status, row.value.as_str()), (CheckStatus::Warn, "Not valid JSON · line 1"));
+            let note = claude_settings_note().unwrap();
+            assert!(note.starts_with(&format!("{}/settings.json isn't valid JSON (line 1)", config)), "{note}");
+            std::fs::write(&file, "{\"model\": \"sonnet\"}").unwrap();
+            assert_eq!(claude_settings_row(), None, "the row goes once it is fixed");
+            assert_eq!(claude_settings_note(), None, "and the launcher's line with it");
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"model\": \"sonnet\"}", "only read");
+    }
+
+    /// #1937: a relative `CLAUDE_CONFIG_DIR` names a file in each worktree,
+    /// so the one in the home folder isn't judged in its place.
+    #[test]
+    fn claude_settings_row_says_nothing_for_a_relative_config_dir() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        std::fs::write(home.path().join(".claude/settings.json"), "{,}").unwrap();
+        let row = claude_settings_row_in(None, home.path()).unwrap();
+        assert_eq!(row.value, "Not valid JSON · line 1");
+        assert!(row.fix.unwrap().starts_with("~/.claude/settings.json isn't valid JSON (line 1)"));
+        for relative in ["claude-work", "~/.claude", "./.claude"] {
+            assert_eq!(claude_settings_row_in(Some(relative), home.path()), None, "{relative}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 import type { Run, RunStage } from "./ipc";
 import { formatUsd } from "./cost";
+import { diffHeaderPath } from "./gitPath";
 import { downloadsFirst, recipeChoices, recipeOrigin, sameRecipe, type RecipeKind, type RecipeReport, type RunRecipe } from "./runRecipe";
 
 /** The recipe the card offers: the dialog's first choice (the one chosen in
@@ -188,8 +189,8 @@ export function diffFileCount(stages: RunStage[]): number | null {
   if (!snapshot) return null;
   const files = new Set<string>();
   for (const line of snapshot.split("\n")) {
-    const m = /^diff --git a\/(.+?) b\//.exec(line);
-    if (m) files.add(m[1]);
+    const path = diffHeaderPath(line);
+    if (path !== null) files.add(path);
   }
   return files.size;
 }
@@ -236,8 +237,9 @@ export function costRow(run: Run, stages: RunStage[]): ReceiptRow {
  * The receipt's "Ran in" row: the mission's sandbox (as it is set now: a
  * change applies from the next stage) and the gates the run stopped at.
  * `execIsolation` is the mission's Execution axis (`sandbox` / `none`),
- * `gitIsolation` its git axis (`readonly` forces the sandbox); both `null`
- * when the workspace has no mission, and then the row says it isn't known.
+ * `gitIsolation` its git axis for a run a Routine dispatched (`readonly`
+ * forces its sandbox), else `null`; both `null` when the workspace has no
+ * mission, and then the row says it isn't known.
  */
 export function placeRow(
   stages: RunStage[],

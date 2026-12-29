@@ -200,6 +200,16 @@ describe("fitReviewDiff (#943)", () => {
     expect(partialReviewLine(f.partial!)).toBe("Read the first part of huge.ts, the first of 2 files; the rest wasn't reviewed.");
   });
 
+  it("names files git quoted as they are on disk", () => {
+    // Git's quoting of `café.ts` and of `Shot 10.11 AM.ts` with a narrow no-break space.
+    const quoted = (raw: string, lines: number) =>
+      `diff --git "a/${raw}" "b/${raw}"\n--- "a/${raw}"\n+++ "b/${raw}"\n@@ -0,0 +1 @@\n` + `+${"x".repeat(99)}\n`.repeat(lines);
+    const cafe = quoted("caf\\303\\251.ts", 2000);
+    const shot = quoted("Shot 10.11\\342\\200\\257AM.ts", 10);
+    const f = fitReviewDiff(cafe + shot, 32_000);
+    expect(f.partial).toEqual({ readFiles: 1, totalFiles: 2, omitted: ["Shot 10.11 AM.ts"], cutFile: "café.ts" });
+  });
+
   it("says a single file over the window was read only in part", () => {
     // ~200 KB lockfile (~67k estimated tokens) against a 64k window.
     const d = file("package-lock.json", 2000);

@@ -332,7 +332,7 @@ export interface ProductionMetrics {
   compared: { now: ProductionFigures; before: ProductionFigures } | null;
 }
 
-// ─── Ship-nothing findings (#1238) ────────────────────────────────
+// ─── A mission's findings (#1238) ─────────────────────────────────
 
 export type FindingsVerdict = "works" | "broken" | "partly" | "couldnt_test";
 
@@ -419,59 +419,9 @@ export interface PtySession {
 }
 
 /** Payload of the `pty://reattached` Tauri event. */
-/** `pty://restarted`: a terminal of a workspace whose mission ships nothing,
- *  running from before the posture changed, was replaced by a fresh shell
- *  behind the process barrier, started in `cwd` (where the old one sat). */
-export interface PtyRestartedEvent {
-  sessionId: string;
-  cwd: string;
-}
-
 export interface PtyReattachedEvent {
   sessionId: string;
 }
-
-/** `pty://barrier` (#1786): what the process barrier of a ship-nothing
- *  terminal holds in its shell. `unwrapped`: `shell`, as the OS says the
- *  terminal's shell process runs it, has startup files the barrier doesn't
- *  wrap, so they can move its folder off the front of PATH. Sent once per
- *  shell process and attachment. */
-export interface PtyBarrierUnwrappedEvent {
-  sessionId: string;
-  state: "unwrapped";
-  shell: string;
-}
-
-/** `pty://barrier` (#1790): as a ship-nothing terminal's shell starts, the
- *  `tools` on this Mac that find no sign-in there when they run outside
- *  Octopush's check. Not sent when there is none. */
-export interface PtyBarrierBlindedEvent {
-  sessionId: string;
-  state: "blinded";
-  tools: string[];
-}
-
-/** What a ship-nothing terminal's shell proved about the process barrier
- *  once its startup files ran (#1787, `ship_barrier::Proof`). */
-export type PtyBarrierState = "proven" | "fell" | "unproven" | "replaced";
-
-/** `pty://barrier` (#1787): terminal `sessionId`'s proof changed to `state`.
- *  `missing` says what a `fell` shell lacks, in words; `pushHeld` whether a
- *  `git push` is still refused there; `blinds` how many sign-in settings a
- *  startup file kept (#1790); `late` that a `proven` came after `unproven`.
- *  The pane writes one line for it; it never spawns or restarts
- *  anything. */
-export interface PtyBarrierProofEvent {
-  sessionId: string;
-  state: PtyBarrierState;
-  missing?: string;
-  pushHeld: boolean;
-  blinds?: number;
-  late: boolean;
-}
-
-/** Every `pty://barrier` payload, told apart by `state`. */
-export type PtyBarrierEvent = PtyBarrierUnwrappedEvent | PtyBarrierBlindedEvent | PtyBarrierProofEvent;
 
 /** Why a terminal wants the user: `idle` from the daemon's heuristic, or from
  *  Claude Code's own hooks (#287) `permission` (a tool use to approve) or

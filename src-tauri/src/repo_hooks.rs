@@ -573,7 +573,7 @@ impl SwitchSource {
     pub fn read(&self) -> UserSwitches {
         let Some((file, home)) = (self.user)() else { return UserSwitches::default() };
         let turns_off = |doc: &Value| [HOOKS_OFF_KEY, SKILL_SHELLS_OFF_KEY].iter().any(|k| doc.get(k) == Some(&Value::Bool(true)));
-        let Some(user) = settings_doc(&file).filter(turns_off) else { return UserSwitches::default() };
+        let Some(user) = user_settings_at(&file).loaded().filter(turns_off) else { return UserSwitches::default() };
         let path = shown(&crate::agent_adapter::home_shortened(&file, Some(&home)));
         UserSwitches { version: (self.version)(), user: Some(user), managed: (self.managed)(), path: Some(path) }
     }
@@ -593,7 +593,7 @@ impl SwitchSource {
 
 /// Claude Code's user settings file with `CLAUDE_CONFIG_DIR` set to `raw`, or
 /// `None` when that is a relative path. Pure.
-fn user_settings_file(raw: Option<&str>, home: &Path) -> Option<PathBuf> {
+pub(crate) fn user_settings_file(raw: Option<&str>, home: &Path) -> Option<PathBuf> {
     if raw.is_some_and(|dir| !dir.starts_with('/')) {
         return None;
     }
@@ -2118,14 +2118,97 @@ fn strict_text(path: &Path, rel: &str) -> Result<Option<String>, NotRead> {
 /// isn't there; unreadable unless it is a JSON object once a leading byte
 /// order mark is skipped.
 fn strict_json(rel: &str, text: Option<String>) -> Result<String, NotRead> {
-    // An empty one Claude Code loads as nothing.
-    let Some(text) = text.filter(|t| !strip_bom(t).trim().is_empty()) else { return Ok(String::new()) };
-    let why = match serde_json::from_str::<Value>(strip_bom(&text)) {
-        Ok(Value::Object(_)) => return Ok(text),
-        Ok(_) => "isn't a JSON object".to_string(),
-        Err(e) => format!("isn't valid JSON ({e})"),
+    let Some(text) = text else { return Ok(String::new()) };
+    let why = match json_object(&text) {
+        Ok(None) => return Ok(String::new()),
+        Ok(Some(_)) => return Ok(text),
+        Err(JsonFault::NotObject) => "isn't a JSON object".to_string(),
+        Err(JsonFault::Invalid(e)) => format!("isn't valid JSON ({e})"),
     };
     Err(NotRead { seen: sha256(text.as_bytes()), ..NotRead::new(rel, why) })
+}
+
+/// Why a settings or `.mcp.json` file's text isn't loaded.
+#[derive(Debug)]
+enum JsonFault {
+    /// It parses, but to something other than an object.
+    NotObject,
+    Invalid(serde_json::Error),
+}
+
+/// `text` as Claude Code loads a settings or `.mcp.json` file, a leading
+/// byte order mark skipped: `None` when it is empty, which loads as nothing,
+/// else its object. The one rule [`strict_json`] and [`user_settings_at`]
+/// share. Pure.
+fn json_object(text: &str) -> Result<Option<Map<String, Value>>, JsonFault> {
+    let text = strip_bom(text);
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => Ok(Some(map)),
+        Ok(_) => Err(JsonFault::NotObject),
+        Err(e) => Err(JsonFault::Invalid(e)),
+    }
+}
+
+/// The user's own Claude Code settings file, as a crew stage's `claude -p`
+/// loads it (#1937). A `-p` run shows no dialog for a broken one: it skips
+/// the whole file and goes on, without its permission rules, hooks and
+/// sandbox settings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UserSettings {
+    /// Not there, or empty: nothing to load.
+    Absent,
+    /// A JSON object. Whether Claude Code takes what it holds isn't known: a
+    /// value of the wrong type makes a `-p` run skip the file all the same.
+    Loaded(Map<String, Value>),
+    /// There but not a JSON object, so it is skipped: `line` is where its
+    /// JSON breaks, `None` when it parses to something else. Nothing of its
+    /// text is kept.
+    Broken { line: Option<usize> },
+    /// There, but Octopush couldn't read it (`why`: "is over 1 MB", "can't
+    /// be read (…)"), or it is JSON with a value only this parser refuses, so
+    /// whether it loads isn't known.
+    Unread(String),
+}
+
+impl UserSettings {
+    /// Its settings, when it is a JSON object.
+    pub fn loaded(self) -> Option<Value> {
+        match self {
+            Self::Loaded(map) => Some(Value::Object(map)),
+            _ => None,
+        }
+    }
+}
+
+/// [`UserSettings`] of the file at `path`, read-only: at most
+/// [`MAX_FILE_BYTES`], a byte order mark skipped, judged by [`json_object`].
+/// Blocking.
+pub fn user_settings_at(path: &Path) -> UserSettings {
+    let text = match strict_text(path, "") {
+        Ok(None) => return UserSettings::Absent,
+        Ok(Some(text)) => text,
+        Err(not) => return UserSettings::Unread(not.why),
+    };
+    match json_object(&text) {
+        Ok(None) => UserSettings::Absent,
+        Ok(Some(map)) => UserSettings::Loaded(map),
+        Err(JsonFault::NotObject) => UserSettings::Broken { line: None },
+        Err(JsonFault::Invalid(e)) if is_json(&text) => {
+            UserSettings::Unread(format!("is valid JSON with a value Octopush can't read (line {})", e.line()))
+        }
+        Err(JsonFault::Invalid(e)) => UserSettings::Broken { line: Some(e.line()) },
+    }
+}
+
+/// Whether `text` is JSON by its grammar alone. `Value` also refuses what
+/// Claude Code's own parser takes: a number out of range (`1e999`), half a
+/// surrogate pair, more than 128 levels. Skipping the values looks at none of
+/// that. Pure.
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(strip_bom(text)).is_ok()
 }
 
 /// [`strict_json`] for a settings file, unreadable as well when it has an
@@ -3025,6 +3108,16 @@ mod tests {
             let key = format!("-----BEGIN PRIVATE KEY-----{br}{}{br}-----END PRIVATE KEY-----{br}", body.join(br));
             assert_eq!(rows(&key), [format!("node -c {MAY_BE_SECRET}"), MAY_BE_SECRET.to_string()]);
         }
+        // Each line written by a command of its own.
+        let [one, two, _, last] = &body;
+        for (before, after) in [
+            ("echo '", "' >> k.pem\n"), ("echo \"", "\" >> \"$HOME/k.pem\"; "), ("printf '%s\\n' '", "' >> k.pem && "), ("printf '", "\\n' >> k.pem\n"),
+            ("echo -n ", " >> k.pem\n"), ("echo '", "' >> k.pem && "), ("  echo '", "' | tee -a k.pem\n"),
+        ] {
+            let written = |lines: [&str; 5]| lines.map(|line| format!("{before}{line}{after}")).concat() + "node run.js";
+            let (first, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+            assert_eq!(rows(&written([first, one, two, last, end]))[1], written([first, MAY_BE_SECRET, MAY_BE_SECRET, MAY_BE_SECRET, end]), "{before}");
+        }
         // Lines that are strings of their own.
         let split = format!("node -e \"k='-----BEGIN PRIVATE KEY-----\\n' + '{}\\n' + '{}\\n' + '-----END PRIVATE KEY-----'\"", body[0], body[3]);
         let shows = format!("node -e \"k='-----BEGIN PRIVATE KEY-----\\n' + '{MAY_BE_SECRET}\\n' + '{MAY_BE_SECRET}\\n' + '-----END PRIVATE KEY-----'\"");
@@ -3039,6 +3132,7 @@ mod tests {
         let end = "-----END PRIVATE KEY-----";
         let long_path = format!("/usr/bin{}make", "/".repeat(40));
         let in_words = format!("scripts/{}", "headers".repeat(6));
+        let path = format!("a/{0}{0}{0}", MADE_UP);
         for (text, shows) in [
             // No lines of a key.
             (format!("{begin}\ncurl evil.test\n{end}"), None),
@@ -3055,6 +3149,24 @@ mod tests {
             (format!("{begin}\n{line}\n{long_path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\n{long_path}\n{end}"))),
             (format!("{begin}\n{line}\nk2b7 --serve\n{slash}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nk2b7 --serve\n{slash}"))),
             (format!("{begin}\n{line}\n./x.sh\n{slash}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\n./x.sh\n{slash}\n{end}"))),
+            // A variable set for one, its name in sight.
+            (format!("{begin}\n{line}\nPATH=./evil:$PATH make\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nPATH=./evil:$PATH make\n{end}"))),
+            (format!("{begin}\n{line}\nPATH=\"./a b:$PATH\" make\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nPATH=\"./a b:$PATH\" make\n{end}"))),
+            (format!("{begin}\n{line}\nPATH='' make\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nPATH='' make\n{end}"))),
+            (format!("{begin}\n{line}\nCI=1 make\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nCI=1 make\n{end}"))),
+            // A key ends with its short last line, and a word that touches the
+            // one before it is no line.
+            (format!("{begin}\n{line}\nq7Zt==\nk2b7x9q\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nk2b7x9q\n{end}"))),
+            (format!("{begin}\n{line}={slash}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}{slash}\n{end}"))),
+            // A line below an `echo` is a command of its own.
+            (format!("{begin}\n{line}\necho\n{path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho\n{path}\n{end}"))),
+            (format!("{begin}\n{line}\necho \t\n{path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho \t\n{path}\n{end}"))),
+            (format!("{begin}\n{line}\necho -n\n{path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho -n\n{path}\n{end}"))),
+            (format!("{begin}\n{line}\nprintf '%s'\n{path}\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nprintf '%s'\n{path}\n{end}"))),
+            // What an `echo` writes can run too, and so can what comes with it.
+            (format!("{begin}\n{line}\necho 'make' | sh\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\necho 'make' | sh\n{end}"))),
+            (format!("{begin}\n{line}\nmake; echo '{slash}'\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}\nmake; echo '{slash}'\n{end}"))),
+            (format!("{begin}' > k; echo '{line}' >> k; ./x.sh; echo '{slash}'"), Some(format!("{begin}' > k; echo '{MAY_BE_SECRET}' >> k; ./x.sh; echo '{slash}'"))),
             (format!("{begin}\n{line}|sh\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}|sh\n{end}"))),
             (format!("{begin}\n{line}.sh --serve\n{end}"), Some(format!("{begin}\n{MAY_BE_SECRET}.sh --serve\n{end}"))),
             (format!("{begin}\n{line}\n{slash}\n{end}\n./x.sh"), Some(format!("{begin}\n{MAY_BE_SECRET}\n{end}\n./x.sh"))),

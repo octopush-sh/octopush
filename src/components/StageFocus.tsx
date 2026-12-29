@@ -18,6 +18,7 @@ import { StageOctoStatus } from "./direct/StageOctoStatus";
 import { buildJournalItems } from "./direct/JournalItems";
 import { EvidenceLine } from "./direct/EvidenceLine";
 import { sideBySideNote } from "../lib/coWriters";
+import { splitLogSegments } from "../lib/stageLog";
 import { Button, IconAction } from "./controls/Button";
 import { Switch } from "./settings/shared";
 import { Stepper } from "./controls/Stepper";
@@ -46,19 +47,6 @@ function parseArtifactText(artifact: string | null): string {
   } catch {
     return "";
   }
-}
-
-/** Split the persisted stage log on `{kind:"reset"}` markers. Segment i is
- *  attempt i+1's journal; the segment after the last marker is the current one. */
-function splitLogSegments(raw: unknown[]): LiveEntry[][] {
-  const segments: LiveEntry[][] = [[]];
-  for (const item of raw) {
-    const e = item as { kind?: unknown } | null;
-    if (!e || typeof e.kind !== "string") continue;
-    if (e.kind === "reset") segments.push([]);
-    else segments[segments.length - 1].push(item as LiveEntry);
-  }
-  return segments;
 }
 
 /** A finished stage's frozen worktree diff. The label is deliberately honest:

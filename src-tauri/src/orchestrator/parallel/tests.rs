@@ -50,6 +50,13 @@ edits() {
   printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e%s","name":"Edit","input":{"file_path":"%s/%s","old_string":"a","new_string":"b"}}]}}\n' "$n" "$PWD" "$1"
   printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e%s","is_error":%s,"content":"done"}]}}\n' "$n" "${2:-false}"
 }
+# Reports an edit of `$1` and leaves the worktree as it is: on a Mac, a name
+# said before its file exists stays as it was written.
+reports() {
+  n=$((n+1))
+  printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e%s","name":"Edit","input":{"file_path":"%s/%s","old_string":"a","new_string":"b"}}]}}\n' "$n" "$PWD" "$1"
+  printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e%s","is_error":false,"content":"done"}]}}\n' "$n"
+}
 patch() { [ "$2" = true ] && s=failed || s=completed; printf '{"type":"item.completed","item":{"id":"e%s","type":"file_change","changes":[%s],"status":"%s"}}\n' "$n" "$1" "$s"; }
 # One patch of `$1` and 250 files more.
 rewrites() { patch "{\"path\":\"$1\"}$(i=0; while [ $i -lt 250 ]; do printf ',{"path":"gen/%s.rs"}' $i; i=$((i+1)); done)"; }
@@ -793,6 +800,73 @@ fn only_a_file_both_changed_side_by_side_counts() {
     assert_eq!((status, said), (RunStatus::Paused, vec![(BOTH.to_lowercase(), false)]));
 }
 
+/// On a Mac: A says a new src.rs, B makes SRC.rs first, and A's next edit
+/// comes back as SRC.rs. A changed one file, and is named once.
+#[test]
+fn a_stage_that_names_one_file_twice_is_named_once() {
+    let a = "wait_for 'start b'; reports src.rs; log said; wait_for 'made b'; edits SRC.rs; ok";
+    let b = "wait_for 'said a'; sleep 0.3; edits SRC.rs; log made; ok";
+    let c = shipping(a, b, vec![]);
+    let (status, said) = (c.drive(), c.same().into_iter().map(|(text, seen)| (text.to_lowercase(), seen)).collect::<Vec<_>>());
+    assert_eq!((status, said), (RunStatus::Paused, vec![(BOTH.to_lowercase(), false)]), "{}", c.journal(1));
+}
+
+/// A name said before its file exists is as it was written, on a Mac too:
+/// it is still that file, in another case or in another Unicode form.
+#[test]
+fn a_name_said_before_its_file_exists_is_still_that_file() {
+    use crate::name_fold::fold;
+    for (said, made) in [("SRC.rs", "src.rs"), ("cafe\u{301}.rs", "caf\u{e9}.rs")] {
+        let a = format!("wait_for 'said b'; sleep 0.3; edits {made}; ok");
+        let c = shipping(&a, &format!("wait_for 'start a'; reports {said}; log said; ok"), vec![]);
+        let status = c.drive();
+        let lines: Vec<(String, bool)> = c.same().into_iter().map(|(text, seen)| (fold(&text), seen)).collect();
+        assert_eq!((status, lines), (RunStatus::Paused, vec![(fold(&BOTH.replace("src.rs", made)), false)]), "{}", c.journal(2));
+    }
+}
+
+/// A, sent back by a review, goes on with the session that ran beside B and
+/// edits `file`, its clock set `back` ms since the attempt was archived; B
+/// ends then too, in the same batch or not (`both`). What the run says after.
+fn went_on(c: &Crew, file: &str, back: i64, both: bool) -> Vec<(String, bool)> {
+    let (a, b) = (c.stages()[1].clone(), c.stages()[2].clone());
+    let db = c.db.lock();
+    db.archive_stage_attempt(&RunStageRow { status: "done".into(), ..a.clone() }, None).unwrap();
+    db.reset_run_stage(&a.id, None, Some("fix it")).unwrap();
+    db.set_stage_co_writers(&a.id, &[]).unwrap();
+    db.set_run_stage_status(&a.id, "running").unwrap();
+    db.append_stage_log_resumed(&c.run, &a.id, None).unwrap();
+    let now = chrono::Utc::now() - chrono::Duration::milliseconds(back);
+    let edit = serde_json::json!({ "kind": "tool", "tool": "edit_file", "hint": file, "files": [file], "at": now.timestamp_millis() + 1 });
+    db.append_stage_log(&c.run, &a.id, &edit.to_string()).unwrap();
+    db.conn_ref().execute("UPDATE run_stages SET finished_at = ?1 WHERE position = 2", [now.to_rfc3339()]).unwrap();
+    db.set_run_stage_status(&a.id, "done").unwrap();
+    let batch = if both { vec![a.id, b.id] } else { vec![a.id] };
+    check_same_files(&db, &c.run, &batch).unwrap();
+    drop(db);
+    c.same()
+}
+
+/// A clock set back makes the second pass's edits look older than the
+/// attempt before it: they still count, beside a sibling of the same batch.
+#[test]
+fn a_clock_set_back_hides_no_clash() {
+    let c = shipping("edits a.rs; ok", EDIT_B, vec![]);
+    assert_eq!((c.drive(), c.same()), (RunStatus::Completed, vec![]));
+    assert_eq!(went_on(&c, "src.rs", 60_000, true), [(BOTH.to_string(), false)]);
+}
+
+/// What is said and not seen yet isn't said again for a pass that writes
+/// the name in another case.
+#[test]
+fn a_file_said_is_said_once_in_any_case() {
+    let c = shipping("wait_for 'start b'; edits SRC.rs; log made; ok", "wait_for 'made a'; edits src.rs; edits b.rs; ok", vec![]);
+    assert_eq!(c.drive(), RunStatus::Paused);
+    let first = c.same();
+    assert!(first.len() == 1 && first[0].0.starts_with("SRC.rs was changed by both"), "{first:?}");
+    assert_eq!(went_on(&c, "src.rs", 0, false), first);
+}
+
 /// A patch can change more files than its journal entry keeps.
 #[test]
 fn a_list_that_was_cut_is_never_called_clean() {
@@ -848,7 +922,7 @@ fn sent_back(first: &str, starts: &[(&str, &str)], beside: bool) -> (usize, Vec<
         db.reset_run_stage(&a.id, None, Some("fix it")).unwrap();
         db.set_stage_co_writers(&a.id, &[]).unwrap();
         db.set_run_stage_status(&a.id, "running").unwrap();
-        db.append_stage_log_resumed(&c.run, &a.id).unwrap();
+        db.append_stage_log_resumed(&c.run, &a.id, None).unwrap();
         if !file.is_empty() {
             let at = chrono::Utc::now().timestamp_millis() + 1;
             let edit = serde_json::json!({ "kind": "tool", "tool": "edit_file", "hint": file, "files": [file], "at": at });
@@ -1014,4 +1088,33 @@ fn a_crew_says_which_branches_take_turns_and_what_to_turn_on() {
          If they won't touch the same ones, turn on Side by side for {label} (stage 5)."
     );
     assert_eq!(said(&[root(), marked(a), marked(b), review(1), review(2)]), [(vec![4], true, reviews)]);
+}
+
+/// An API review that may only read files, with the MCP servers named.
+fn api_reader(servers: &[&str]) -> StageDraft {
+    StageDraft {
+        substrate: "api".into(),
+        tools: Some(vec!["read_file".into(), "list_files".into()]),
+        mcp_servers: servers.iter().map(|s| s.to_string()).collect(),
+        ..stage("r", "code_review", &[0])
+    }
+}
+
+#[test]
+fn an_api_reader_with_mcp_servers_takes_the_writers_turn() {
+    // #1956: an MCP tool may write files, so the stage counts as a writer
+    // until its servers' tools are known to be marked read-only.
+    let c = crew(vec![api_reader(&["tracker"])], &[]);
+    let stages = c.stages();
+    let db = c.db.lock();
+    let (root, a) = (stage("root", "implement", &[]), stage("a", "implement", &[0]));
+    assert!(turns(&db, &[root.clone(), a.clone(), api_reader(&[])]).is_empty(), "with no server it only reads");
+    let waits: Vec<Vec<i64>> = turns(&db, &[root, a, api_reader(&["tracker"])]).into_iter().map(|t| t.waits).collect();
+    assert_eq!(waits, [vec![2]]);
+    // In a run: no server, or servers not started (nothing says what they list).
+    assert!(mcp_reads(&db, &stages[0].id, None));
+    assert!(!mcp_reads(&db, &stages[1].id, None));
+    assert!(!read_only(&db, &stages[1], None));
+    let registry = crate::mcp::McpRegistry::new();
+    assert!(!read_only(&db, &stages[1], Some(&registry)), "a registry that never started it knows nothing");
 }

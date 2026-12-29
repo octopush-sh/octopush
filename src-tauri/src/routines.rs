@@ -402,15 +402,21 @@ const REPORT_READ_BYTES: usize = 64 * 1024;
 /// (`mcp::redact_text`, a best effort: a setup script under `set -x` prints
 /// what it exports). In that order, since a colour code can split a token,
 /// and before anything is cut, since half a token no longer reads as one.
-fn printed(stderr: &str) -> String {
+/// `command` is what ran: a line its own script leads with its name is a
+/// message, not a header (`mcp::redact_command_output`, #2000).
+fn printed(command: &str, stderr: &str) -> String {
     let mut from = stderr.len().saturating_sub(REPORT_READ_BYTES);
     while !stderr.is_char_boundary(from) {
         from += 1;
     }
     let mut read = &stderr[from..];
     if from > 0 {
-        // Not from the middle of a line, which may hold the end of a token.
-        read = read.split_once(['\n', '\r']).map_or(read, |(_, rest)| rest);
+        // Not from the middle of a line, which may hold the end of a token,
+        // unless that line is all there is (#2000).
+        let rest = read.split_once(['\n', '\r']).map_or("", |(_, rest)| rest);
+        if !rest.trim().is_empty() {
+            read = rest;
+        }
     }
     let settled = read.replace("\r\n", "\n");
     let settled: Vec<&str> = settled
@@ -422,14 +428,14 @@ fn printed(stderr: &str) -> String {
         .collect();
     let clean = crate::talk_shell::clean_output(&settled.join("\n"));
     let clean: String = clean.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
-    crate::mcp::redact_text(&clean, &[])
+    crate::mcp::redact_command_output(&clean, &crate::mcp::script_names(command))
 }
 
 /// Why a routine's command failed, for `last_outcome` (#1898): `what` and the
 /// stderr tail on the first line, then, when that line left some of it out,
 /// what the command [`printed`], whole up to `error::KEPT_OUTPUT_MAX_CHARS`.
-fn failure_report(what: &str, stderr: &str) -> String {
-    let stderr = printed(stderr);
+fn failure_report(command: &str, what: &str, stderr: &str) -> String {
+    let stderr = printed(command, stderr);
     let tail = stderr_tail(&stderr);
     if tail.is_empty() {
         return what.to_string();
@@ -450,15 +456,16 @@ fn summary_line(report: &str) -> &str {
 
 /// Classify a finished condition: exit 0 ⇒ `Met`, exit 1 ⇒ `NotMet`, anything
 /// else (exit 2, 127, killed by a signal) ⇒ `Error` carrying the stderr tail,
-/// so a broken check never reads as a legitimate "nothing to do".
-pub fn classify_condition_exit(code: Option<i32>, stderr: &str) -> ConditionEval {
+/// so a broken check never reads as a legitimate "nothing to do". `command` is
+/// the condition that ran.
+pub fn classify_condition_exit(command: &str, code: Option<i32>, stderr: &str) -> ConditionEval {
     let what = match code {
         Some(0) => return ConditionEval::Met,
         Some(1) => return ConditionEval::NotMet,
         Some(n) => format!("exit {n}"),
         None => "killed by a signal".to_string(),
     };
-    ConditionEval::Error(failure_report(&what, stderr))
+    ConditionEval::Error(failure_report(command, &what, stderr))
 }
 
 /// Read a child pipe to the end, lossily (a condition's stderr is shown, never
@@ -514,7 +521,7 @@ pub async fn evaluate_condition_with_env(
     env: &[(&str, String)],
 ) -> ConditionEval {
     match run_bounded("condition", command, cwd, timeout, path, env).await {
-        Ok((code, stderr)) => classify_condition_exit(code, &stderr),
+        Ok((code, stderr)) => classify_condition_exit(command, code, &stderr),
         Err(msg) => ConditionEval::Error(msg),
     }
 }
@@ -569,7 +576,7 @@ pub async fn run_setup_with_env(
     env: &[(&str, String)],
 ) -> Result<(), String> {
     let (code, stderr) = run_bounded("setup", script, cwd, timeout, path, env).await?;
-    classify_setup_exit(code, &stderr)
+    classify_setup_exit(script, code, &stderr)
 }
 
 /// Whether a fresh routine workspace whose setup failed may be removed: only
@@ -581,13 +588,14 @@ pub fn discards_on_setup_failure(outcome: crate::workspace::CreateOutcome) -> bo
 
 /// exit 0 ⇒ `Ok`; anything else ⇒ `Err("exit N · <stderr tail>")`, with the
 /// whole stderr under it when the tail left some out (`failure_report`).
-pub fn classify_setup_exit(code: Option<i32>, stderr: &str) -> Result<(), String> {
+/// `script` is the setup script that ran.
+pub fn classify_setup_exit(script: &str, code: Option<i32>, stderr: &str) -> Result<(), String> {
     let what = match code {
         Some(0) => return Ok(()),
         Some(n) => format!("exit {n}"),
         None => "killed by a signal".to_string(),
     };
-    Err(failure_report(&what, stderr))
+    Err(failure_report(script, &what, stderr))
 }
 
 /// Run `command` under `bash -c` in `cwd` with `PATH = path`, bounded by
@@ -1385,7 +1393,8 @@ impl Orchestrator {
             self.db().lock().clear_routine_hooks_skip(&r.id)?;
             return Ok(Ok(Default::default()));
         }
-        let ships_nothing = crate::commands::checkout_ships_nothing(&self.db().lock(), Some(workspace_id), checkout);
+        // As the stage driver holds the run it dispatches (#2155).
+        let ships_nothing = launch::routines_ship_nothing(&self.db().lock(), workspace_id);
         let switches = self.switches.read_async().await;
         let path = std::path::PathBuf::from(checkout);
         let read = crate::repo_hooks::bounded(crate::repo_hooks::READ_BOUND, move || {

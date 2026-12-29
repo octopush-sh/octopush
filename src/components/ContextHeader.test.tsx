@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { branchFloorChars, BRANCH_FLOOR_CH, ContextHeader, outsideLine, SHIPS_NOTHING_TITLE } from "./ContextHeader";
+import { branchFloorChars, BRANCH_FLOOR_CH, ContextHeader, outsideLine } from "./ContextHeader";
 import { useWorkspaceListenersStore } from "../stores/workspaceListenersStore";
 import { MidTruncate } from "./primitives/MidTruncate";
 import { useIssuesStore } from "../stores/issuesStore";
@@ -118,16 +118,13 @@ describe("ContextHeader", () => {
   });
 
   it("shows the mission's sandbox toggle in the eyebrow: Shield on, ShieldOff off (#1230)", () => {
-    const header = (exec: string, git = "worktree") => (
-      <ContextHeader {...baseProps} workspaceName="X" branch="feat/x" gitStatus={null} missionIntent="build" missionId="m1" missionExecIsolation={exec} missionGitIsolation={git} />
+    const header = (exec: string) => (
+      <ContextHeader {...baseProps} workspaceName="X" branch="feat/x" gitStatus={null} missionIntent="build" missionId="m1" missionExecIsolation={exec} />
     );
     const { rerender } = render(header("sandbox"));
     expect(screen.getByRole("button", { name: "Sandbox on" })).toHaveAttribute("data-tour", "header-sandbox");
     rerender(header("none"));
     expect(screen.getByRole("button", { name: "Sandbox off" })).toBeInTheDocument();
-    // A read-only mission forces it on, whatever its Execution axis says.
-    rerender(header("none", "readonly"));
-    expect(screen.getByRole("button", { name: "Sandbox on" })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("shows the workspace's port range in the eyebrow and the provenance popover (#1219)", async () => {
@@ -222,24 +219,10 @@ describe("ContextHeader", () => {
     expect(screen.queryByRole("button", { name: /^Sandbox/ })).not.toBeInTheDocument();
   });
 
-  it("shows the test intent and the ship-nothing glyph, and no glyph for a read-only or delivering mission", () => {
-    const { rerender } = render(
-      <ContextHeader {...baseProps} workspaceName="X" branch="test/ENG-42" gitStatus={null} missionIntent="test" missionGitIsolation="ephemeral" />,
-    );
+  it("shows a mission's intent and nothing about what it may do (#2155)", () => {
+    render(<ContextHeader {...baseProps} workspaceName="X" branch="test/ENG-42" gitStatus={null} missionIntent="test" missionId="m1" />);
     expect(screen.getByText("test")).toBeInTheDocument();
-    expect(screen.getByTitle(/ships nothing/i)).toHaveAttribute("data-tour", "context-ships-nothing");
-    // It says where the tools on PATH are checked, and where only git push
-    // is refused (#1786): "terminal", since Talk's own bash holds it.
-    const title = screen.getByTitle(/ships nothing/i).getAttribute("title");
-    expect(title).toBe(SHIPS_NOTHING_TITLE);
-    expect(title).toContain("In Talk, in crews and in zsh, bash, sh and dash terminals, git, gh and the publish and deploy tools found on PATH are checked too");
-    expect(title).toContain("in a fish terminal, or one whose shell the barrier doesn't wrap, only git push is.");
-    expect(title).toContain("or a tool called by its full path, isn't.");
-    expect(title).not.toMatch(/a script finds on PATH/);
-    rerender(<ContextHeader {...baseProps} workspaceName="X" branch="x" gitStatus={null} missionIntent="review" missionGitIsolation="readonly" />);
-    expect(screen.queryByTitle(/ships nothing/i)).not.toBeInTheDocument();
-    rerender(<ContextHeader {...baseProps} workspaceName="X" branch="x" gitStatus={null} missionIntent="build" missionGitIsolation="ephemeral" />);
-    expect(screen.queryByTitle(/ships nothing/i)).not.toBeInTheDocument();
+    expect(screen.queryByTitle(/ships nothing|read-only/i)).not.toBeInTheDocument();
   });
 
   it("renders the branch on the chip and again in its provenance popover", () => {
@@ -1363,12 +1346,10 @@ describe("ContextHeader — the window bar's identity cluster (#1352)", () => {
   });
 
   it("names a probe mission a spike, on its glyph and in the mission card", () => {
-    render(<ContextHeader workspaceName="X" branch="spike/x" gitStatus={null} missionIntent="probe" missionId="m1" missionGitIsolation="ephemeral" />);
+    render(<ContextHeader workspaceName="X" branch="spike/x" gitStatus={null} missionIntent="probe" missionId="m1" />);
     expect(screen.getByRole("img", { name: "Mission intent: spike" })).toHaveAttribute("title", "Mission intent: spike");
     const card = document.getElementById("octo-branch-provenance")!;
     expect(card.querySelector("dd")).toHaveTextContent("spike");
-    // A spike that runs locally ships nothing.
-    expect(screen.getByTitle(/ships nothing/i)).toHaveAttribute("data-tour", "context-ships-nothing");
   });
 
   it("puts the worktree in the mission card, selectable", () => {

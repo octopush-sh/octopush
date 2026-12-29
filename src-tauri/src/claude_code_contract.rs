@@ -18,6 +18,7 @@
 //! | `SKILL.md` / `.claude/agents/*.md` frontmatter (incl. `effort:`, and the 64 KB a project's may be) | `skills`, `skills::agents`, `repo_hooks::read` |
 //! | skill shell commands (`` !`…` ``, ```` ```! ````) and `disableSkillShellExecution` | `repo_hooks::parse_skill_shell`, `cli_runner::disable_skill_shell` |
 //! | user settings `disableAllHooks` / `disableSkillShellExecution` over a project's (2.1.353), and the same keys in a stage's `--settings` | `repo_hooks::UserSwitches`, `cli_runner::pin_off`, `ship_guard::guard_args` |
+//! | `--disallowedTools` of a read-only stage, `mcp__*` included (#2044) | `cli_runner::cli_disallowed_tools`, `cli_runner::MCP_TOOLS_DENY_RULE` |
 //! | `worktree.baseRef` in a stage's `--settings` (subagent worktrees) | `cli_runner::CLAUDE_STAGE_SETTINGS`, `cli_runner::CLAUDE_SANDBOXED_STAGE_SETTINGS` |
 //! | `claude mcp add octopush …` argv | `mcp_setup` |
 //! | `Notification` / `Stop` / `StopFailure` / `Interrupt` hook stdin payloads | `agent_adapter::parse_hook_event`, `claude_hooks::record_hook` |
@@ -1300,6 +1301,14 @@ fn a_result_is_rebuilt_only_without_the_fix() {
         (None, Some("2.1.352"), false),
         (None, None, true),
         (Some("unknown"), None, true),
+        // A version the stream names in another shape is still read.
+        (Some("v2.1.352"), None, false),
+        (Some("2.1.352 (Claude Code)"), None, false),
+        (Some("v2.1.351"), None, true),
+        // One it doesn't name hides nothing: the probed one counts.
+        (Some(""), Some("2.1.352"), false),
+        (Some("unknown"), Some("2.1.352"), false),
+        (Some("unknown"), Some("2.1.351"), true),
     ] {
         assert_eq!(rebuilt(running, probed), expected, "running {running:?}, probed {probed:?}");
     }
@@ -3303,6 +3312,32 @@ fn a_gateway_answering_401_on_2_1_353_halts_the_stage_on_the_missing_key() {
     assert_eq!(apply_gateway_key_refused(parsed(), &w, Some("2.1.352"), true).error, raw.error, "[{fx}]");
     assert_eq!(apply_gateway_key_refused(parsed(), &w, None, true).error, raw.error, "[{fx}] unknown version");
     assert!(is_gateway_key_refused(apply_gateway_key_refused(parsed(), &w, Some("2.1.353"), true).error.as_deref().unwrap()));
+    // The stream's version is read as `claude --version` is; one that doesn't
+    // parse falls back to the probed one.
+    let versioned = |version: &str| {
+        let events: Vec<Value> = events
+            .iter()
+            .map(|e| {
+                let mut e = e.clone();
+                if e["subtype"] == "init" {
+                    e["claude_code_version"] = Value::from(version);
+                }
+                e
+            })
+            .collect();
+        gateway_watch(&events)
+    };
+    for (running, probed, refused) in [
+        ("v2.1.353", None, true),
+        ("2.1.353 (Claude Code)", None, true),
+        ("v2.1.352", Some("2.1.353"), false),
+        ("", Some("2.1.353"), true),
+        ("unknown", Some("2.1.353"), true),
+        ("unknown", Some("2.1.352"), false),
+    ] {
+        let out = apply_gateway_key_refused(parsed(), &versioned(running), probed, true);
+        assert_eq!(is_gateway_key_refused(out.error.as_deref().unwrap()), refused, "[{fx}] running {running:?}, probed {probed:?}");
+    }
 
     // A reply after the 401s means a request got through: another cause.
     let mut replied = events.clone();
@@ -6591,4 +6626,32 @@ fn recorded_auth_status_kinds_read_through_the_parser() {
             assert!(crate::agent_adapter::parse_claude_logged_in(&text).is_some(), "[{fx}] loggedIn unread");
         }
     }
+}
+
+// ─── Read-only stages withhold MCP tools (#2044) ─────────────────────────
+//
+// Claude Code's permission docs
+// (code.claude.com/docs/en/agent-sdk/permissions#allow-and-deny-rules):
+// "`"mcp__*"` matches every MCP tool across all servers", and a deny holds in
+// every permission mode, `bypassPermissions` included. A review stage's argv,
+// fresh and resumed, is pinned here whole.
+
+#[test]
+fn a_review_stage_denies_every_mcp_tool_under_bypass() {
+    let git = crate::orchestrator::cli_runner::review_disallowed_tools();
+    let denied = format!("AskUserQuestion,EnterWorktree,ExitWorktree,{git},mcp__*");
+    let settings = crate::orchestrator::cli_runner::CLAUDE_STAGE_SETTINGS.to_string();
+    let argv = |middle: [&str; 2]| -> Vec<String> {
+        ["-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-5-5"]
+            .into_iter()
+            .chain(middle)
+            .chain(["--permission-mode", "bypassPermissions", "--max-turns", "10", "--settings", settings.as_str(), "--disallowedTools", denied.as_str()])
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(build_cli_args("claude-sonnet-5-5", "sys", 10, true), argv(["--append-system-prompt", "sys"]));
+    assert_eq!(build_cli_args_resume("claude-sonnet-5-5", "sess", 10, true), argv(["--resume", "sess"]));
+    // A writer keeps the servers it has.
+    assert!(!build_cli_args("claude-sonnet-5-5", "sys", 10, false).iter().any(|a| a.contains("mcp__")));
+    assert!(!build_cli_args_resume("claude-sonnet-5-5", "sess", 10, false).iter().any(|a| a.contains("mcp__")));
 }

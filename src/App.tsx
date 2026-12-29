@@ -226,9 +226,6 @@ function App() {
   const activeMissionExecIsolation = useMissionsStore((s) =>
     activeWorkspaceId ? s.missionByWorkspaceId[activeWorkspaceId]?.execIsolation ?? null : null,
   );
-  const activeMissionGitIsolation = useMissionsStore((s) =>
-    activeWorkspaceId ? s.missionByWorkspaceId[activeWorkspaceId]?.gitIsolation ?? null : null,
-  );
 
   // Per-workspace "actively processing" signal for the rail's marching bar.
   // Each selector derives the SET of workspaces with live activity and is
@@ -2733,7 +2730,6 @@ function App() {
               missionIntent={activeMissionIntent}
               missionId={activeMissionId}
               missionExecIsolation={activeMissionExecIsolation}
-              missionGitIsolation={activeMissionGitIsolation}
             />
           ) : null
         }
@@ -3000,6 +2996,7 @@ function App() {
                     defaultTask={activeWorkspace.task || ""}
                     linkedIssueKey={activeWorkspace.linkedIssueKey ?? null}
                     workspacePath={activeWorkspace.worktreePath || project.path}
+                    onOpenFile={(p) => navigateToFile(p, "editor")}
                   />
                 )}
                 </ErrorBoundary>
@@ -3325,7 +3322,7 @@ function App() {
                     }
                   : undefined,
                 mode:
-                  activeThreadId && threadMode && !threadMode.forced
+                  activeThreadId && threadMode
                     ? {
                         current: threadMode.effective,
                         onSet: (m: PermissionMode) => void usePermissionModeStore.getState().set(activeThreadId, m),
@@ -3385,6 +3382,7 @@ function App() {
           setSettingsFocus(null);
         }}
         onIssueTrackerConfigSaved={refreshIssueTrackerConfigured}
+        onOpenFile={activeWorkspace ? (p) => navigateToFile(p, "editor") : undefined}
       />
       </ErrorBoundary>
 

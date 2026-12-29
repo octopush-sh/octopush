@@ -171,6 +171,14 @@ describe("a Direct run's end", () => {
     expect(diffFileCount([stage({ position: 0 })])).toBeNull();
   });
 
+  it("counts files git quoted: an accent, a screenshot's narrow space", () => {
+    const diff =
+      'diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"\n+x\n' +
+      'diff --git "a/Shot 10.11\\342\\200\\257AM.png" "b/Shot 10.11\\342\\200\\257AM.png"\n' +
+      "diff --git a/plain.ts b/plain.ts\n+y\n";
+    expect(diffFileCount([stage({ position: 0, diffSnapshot: diff })])).toBe(3);
+  });
+
   it("says what it cost against the budget, and when the total isn't complete", () => {
     const stages = [
       stage({ id: "a", position: 0, status: "done" }),
