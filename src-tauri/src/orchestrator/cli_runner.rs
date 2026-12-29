@@ -1188,7 +1188,8 @@ pub fn is_gateway_key_refused(error: &str) -> bool {
 pub(crate) struct GatewayAuthWatch {
     /// The last retry was a 401 and no reply came through since.
     unauthorized: bool,
-    /// From `system/init`.
+    /// From `system/init`, read as `claude --version` is; `None` when it
+    /// doesn't parse, so the probed one counts.
     version: Option<String>,
 }
 
@@ -1201,7 +1202,10 @@ impl GatewayAuthWatch {
         }
         match v.get("type").and_then(Value::as_str) {
             Some("system") if is_init_event(v) => {
-                self.version = v.get("claude_code_version").and_then(Value::as_str).map(str::to_string);
+                self.version = v
+                    .get("claude_code_version")
+                    .and_then(Value::as_str)
+                    .and_then(crate::agent_adapter::parse_claude_version);
             }
             // The latest retry's status is the one that counts.
             Some("system") if crate::orchestrator::live::api_retry_cause(v).is_some() => {
@@ -2134,7 +2138,10 @@ impl FinalAnswerWatch {
                 return;
             }
             Some("system") if is_init_event(v) => {
-                self.version = v.get("claude_code_version").and_then(Value::as_str).map(str::to_string);
+                self.version = v
+                    .get("claude_code_version")
+                    .and_then(Value::as_str)
+                    .and_then(crate::agent_adapter::parse_claude_version);
                 return;
             }
             Some("assistant") => {}

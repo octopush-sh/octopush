@@ -3,7 +3,7 @@
 ### Improvements
 
 - **Run cost prices gateway aliases as Claude Code names them** — With **Read Run cost from Claude Code's telemetry** on, a request on a gateway alias Octopush doesn't know is priced at the rates of the model Claude Code 2.1.345+ names for it. An alias you list without a price stays unpriced, and a price you set for it yourself replaces the other at the next launch or pricing refresh. When neither name has a price, the request stays unpriced.
-- **Subagent worktrees start from the crew's last commit** — A subagent that a Claude Code stage puts in its own worktree now starts from the last commit on the crew's branch, not from your default branch. Changes the crew hasn't committed aren't in that checkout. Those under `.claude/worktrees/` stay out of Review's untracked files and the collision radar.
+- **Subagent worktrees start from the crew's last commit** — A subagent that a Claude Code stage puts in its own worktree now starts from the last commit on the crew's branch, not from your default branch. Changes the crew hasn't committed aren't in that checkout. Checkouts under `.claude/worktrees/` stay out of Review's untracked files and the collision radar.
 
 ### Fixes
 
