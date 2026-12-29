@@ -6618,6 +6618,11 @@ mod orchestrator_tests {
             ("test", "ephemeral", true, false),
             ("review", "ephemeral", true, false),
             ("review", "worktree", true, false),
+            // What the wizard stores since a purpose picks no checkout.
+            ("test", "worktree", true, false),
+            ("test", "pr", true, false),
+            ("probe", "worktree", true, false),
+            ("perf", "pr", true, false),
             ("review", "readonly", false, true),
             ("perf", "readonly", false, true),
         ] {
