@@ -7218,7 +7218,7 @@ impl CliRunner {
             && matches!(dialect, CliDialect::Claude)
             && result_line.as_deref().is_some_and(|line| exited_after_answer(line, &stderr_out));
         if late_exit {
-            emitter.notice(EXITED_AFTER_ANSWER);
+            emitter.notice(&exited_after_answer_note(cli_version.as_ref().and_then(|v| v.version.as_deref())));
         }
         let exit_success = exit_success || late_exit;
         // The answer came before the results of work that was still running.
@@ -7919,7 +7919,18 @@ pub const CLAUDE_LATE_LIMIT_EXIT_FIX: &str = "2.1.354";
 pub const NO_MESSAGES_RETURNED: &str = "No messages returned from query";
 
 /// The journal's note on a stage whose CLI exited 1 after its answer.
-pub const EXITED_AFTER_ANSWER: &str = "Claude Code exited 1 after its answer (fixed in 2.1.354)";
+pub const EXITED_AFTER_ANSWER: &str = "Claude Code exited 1 after its answer";
+
+/// [`EXITED_AFTER_ANSWER`], naming the fix only when `cli_version` is known
+/// to be older than [`CLAUDE_LATE_LIMIT_EXIT_FIX`]. Pure.
+pub(crate) fn exited_after_answer_note(cli_version: Option<&str>) -> String {
+    let old = cli_version.is_some_and(|v| crate::agent_adapter::version_below(v, CLAUDE_LATE_LIMIT_EXIT_FIX));
+    if old {
+        format!("{EXITED_AFTER_ANSWER} (fixed in {CLAUDE_LATE_LIMIT_EXIT_FIX})")
+    } else {
+        EXITED_AFTER_ANSWER.to_string()
+    }
+}
 
 /// True when a Claude stage that exited non-zero had already given its
 /// answer: its `result` is a success with text, and stderr carries

@@ -173,3 +173,12 @@ fn only_a_successful_answer_with_the_cli_s_line_is_an_exit_after_the_answer() {
     assert!(!exited_after_answer(&stopped, line));
     assert!(!exited_after_answer("not json", line));
 }
+
+#[test]
+fn the_journal_names_the_fix_only_on_a_cli_known_to_lack_it() {
+    let fixed = format!("{EXITED_AFTER_ANSWER} (fixed in 2.1.354)");
+    assert_eq!(exited_after_answer_note(Some("2.1.353")), fixed);
+    assert_eq!(exited_after_answer_note(Some("2.1.354")), EXITED_AFTER_ANSWER);
+    assert_eq!(exited_after_answer_note(Some("2.2.0")), EXITED_AFTER_ANSWER);
+    assert_eq!(exited_after_answer_note(None), EXITED_AFTER_ANSWER, "an unknown version makes no claim");
+}
