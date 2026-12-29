@@ -205,7 +205,7 @@ export function haltCause(error: string | null, maxIterations: number): HaltCaus
   // starts, so no request was sent for a rule to refuse.
   if (isRepoHooksOn(raw)) {
     // "This run began with the repo's hooks off, as your own Claude Code
-    // settings had them, so you weren't asked about them. This mission ships
+    // settings had them, so you weren't asked about them. This run ships
     // nothing now, which turns hooks on. Approve them, then re-run the stage."
     const line = raw.split("\n")[0];
     const cut = line.indexOf(". ");

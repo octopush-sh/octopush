@@ -18,4 +18,10 @@ describe("testBrief", () => {
     expect(unread).toContain("Test ENG-42: Sign-in keeps the return path\n\nThe ticket's description couldn't be read.");
     expect(unread).not.toContain("Description:");
   });
+
+  it("never tells the agent it may not reach elsewhere, or to go to another mission (#2155)", () => {
+    for (const brief of [testBrief(ticket), testBrief(ticket, true), testBrief({ ...ticket, description: "Follow the steps in the comments." })]) {
+      expect(brief).not.toMatch(/ships? nothing|locally|read-only|don't (push|post|publish|comment)|do not|build or fix|\bmission\b/i);
+    }
+  });
 });

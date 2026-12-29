@@ -1027,6 +1027,9 @@ pub struct AddedFile {
     /// a `*.key` file: a zip one is a Keynote document, not a key. Across a
     /// range, set only when every add of the path was a zip.
     pub zip: bool,
+    /// `path` is the name of a tag on a file, not a file's: it never turns a
+    /// rule off.
+    pub is_ref: bool,
 }
 
 impl AddedFile {
@@ -1383,8 +1386,8 @@ fn scan_hits(files: &[AddedFile], known: &[KnownSecret]) -> Vec<Hit> {
         }
         let env_file = is_env_file(path);
         let mcp_config = is_mcp_config(path);
-        let doc_file = is_doc_file(path);
-        let generic_ok = !is_test_path(path) && !is_lockfile(path);
+        let doc_file = !file.is_ref && is_doc_file(path);
+        let generic_ok = file.is_ref || (!is_test_path(path) && !is_lockfile(path));
         // AWS needs the key id AND a secret within a few lines of it:
         // (line number, index into `file.lines`), sorted. `range_files`
         // appends lines from several commits, so the numbers aren't monotonic.
@@ -2569,10 +2572,9 @@ pub fn staged_files(path: &Path) -> AppResult<Collected> {
 
 /// Where a range starts: after commits already on the remote, or — when
 /// nothing marks the remote's side — after every remote-tracking ref the
-/// glob matches: `refs/remotes/*` (`git log HEAD --not --remotes`), or one
-/// remote's `refs/remotes/origin/*` (`--remotes=origin`). `Root` when the
-/// destination is known to hold nothing (a URL, a path, a remote never
-/// fetched): every commit is new to it.
+/// glob matches: `refs/remotes/*` (`git log HEAD --not --remotes`). `Root`
+/// when the destination is known to hold nothing (a URL, a path, a remote
+/// never fetched): every commit is new to it.
 #[derive(Clone)]
 enum RangeBase {
     After(Vec<Oid>),
@@ -2718,10 +2720,87 @@ fn head_branch(repo: &Repository) -> Option<String> {
     head.shorthand().ok().map(str::to_string)
 }
 
-/// Everything `remote` is known to hold: every commit one of its own refs
-/// has (#1033). `None` when `remote` isn't a remote name (a URL, a path) or
-/// has no remote-tracking ref at all (never fetched).
-fn held_by(repo: &Repository, remote: &str) -> Option<RangeBase> {
+/// Every `remote.<name>.<key>` of the config, with its remote's name. `None`
+/// when the config can't be read.
+pub(crate) fn remote_settings(repo: &Repository, key: &str) -> Option<Vec<(String, String)>> {
+    let config = repo.config().ok()?;
+    let mut entries = config.entries(Some(&format!(r"^remote\..*\.{key}$"))).ok()?;
+    let mut found = Vec::new();
+    while let Some(entry) = entries.next() {
+        let entry = entry.ok()?;
+        let name = String::from_utf8_lossy(entry.name_bytes()).into_owned();
+        let remote = name.strip_prefix("remote.").and_then(|n| n.strip_suffix(key)?.strip_suffix('.'));
+        if let (Some(remote), true) = (remote, entry.has_value()) {
+            found.push((remote.to_string(), String::from_utf8_lossy(entry.value_bytes()).into_owned()));
+        }
+    }
+    Some(found)
+}
+
+/// One fetch refspec of `remote`: what it takes `from` there, and the refs
+/// it writes that `to` here.
+pub(crate) struct Fetch {
+    pub remote: String,
+    from: String,
+    to: String,
+}
+
+impl Fetch {
+    /// Whether it writes the ref `name`.
+    pub fn writes(&self, name: &str) -> bool {
+        globbed(&self.to, name).is_some()
+    }
+
+    /// Where it writes the remote's ref `theirs`.
+    pub fn writes_to(&self, theirs: &str) -> Option<String> {
+        // `main` is short for `refs/heads/main`, or for a tag's.
+        if theirs.ends_with(&format!("/{}", self.from)) {
+            return Some(self.to.clone());
+        }
+        globbed(&self.from, theirs).map(|rest| self.to.replacen('*', rest, 1))
+    }
+}
+
+/// What the `*` of `pattern` stands for in `name`, nothing when it has none.
+/// `None` when `name` doesn't fit it.
+fn globbed<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    match pattern.split_once('*') {
+        Some((before, after)) => name.strip_prefix(before)?.strip_suffix(after),
+        None => (pattern == name).then_some(""),
+    }
+}
+
+/// Every remote's fetch refspecs, `None` when the config can't be read.
+pub(crate) fn fetches(repo: &Repository) -> Option<Vec<Fetch>> {
+    let written = |(remote, spec): (String, String)| {
+        let (from, to) = spec.trim_start_matches('+').split_once(':')?;
+        let to = if to.starts_with("remotes/") { format!("refs/{to}") } else { to.to_string() };
+        Some(Fetch { remote, from: from.to_string(), to })
+    };
+    Some(remote_settings(repo, "fetch")?.into_iter().filter_map(written).collect())
+}
+
+/// Whether a remote other than `remote` writes the ref `name` when it is
+/// fetched (`team/alice` next to `team`, or two remotes fetched into one
+/// place): `name` may then say what that one holds. Taken to when the config
+/// can't be read.
+fn another_writes(fetches: &Option<Vec<Fetch>>, remote: &str, name: &str) -> bool {
+    fetches.as_ref().is_none_or(|all| all.iter().any(|f| f.remote != remote && f.writes(name)))
+}
+
+/// One remote-tracking ref, as it is here.
+pub(crate) struct HeldRef {
+    pub name: String,
+    /// The ref it names, for one like `origin/HEAD`.
+    pub symbolic: Option<String>,
+    /// What it points at, a tag too.
+    pub id: Option<Oid>,
+    pub commit: Oid,
+}
+
+/// The refs that match all of `remote`'s, when it has any. `None` when
+/// `remote` isn't a remote's name (a URL, a path), or was never fetched.
+fn fetched(repo: &Repository, remote: &str) -> Option<String> {
     // Control bytes first: `is_valid_name` panics on an interior NUL.
     if remote.is_empty()
         || remote.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -2730,7 +2809,29 @@ fn held_by(repo: &Repository, remote: &str) -> Option<RangeBase> {
         return None;
     }
     let glob = format!("refs/remotes/{remote}/*");
-    has_refs(repo, &glob).then_some(RangeBase::NotOn(glob))
+    has_refs(repo, &glob).then_some(glob)
+}
+
+/// The refs that say what `remote` holds, for every push the guard reads:
+/// its own remote-tracking refs, less the ones [`another_writes`]. One that
+/// can't be read is skipped, which only widens the range (#1887). `None` when
+/// [`fetched`] is.
+pub(crate) fn held_refs(repo: &Repository, remote: &str) -> Option<Vec<HeldRef>> {
+    let glob = fetched(repo, remote)?;
+    let fetches = fetches(repo);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let refs = repo.references_glob(&glob).into_iter().flatten().flatten();
+    let refs = refs.filter_map(|r| {
+        let commit = r.peel_to_commit().ok()?.id();
+        Some(HeldRef { name: text(r.name_bytes()), symbolic: r.symbolic_target_bytes().map(text), id: r.target(), commit })
+    });
+    Some(refs.filter(|r| ![Some(&r.name), r.symbolic.as_ref()].into_iter().flatten().any(|name| another_writes(&fetches, remote, name))).collect())
+}
+
+/// Everything `remote` is known to hold: every commit one of its own refs
+/// has (#1033, [`held_refs`]).
+fn held_by(repo: &Repository, remote: &str) -> Option<RangeBase> {
+    Some(RangeBase::After(held_refs(repo, remote)?.into_iter().map(|r| r.commit).collect()))
 }
 
 /// Where a push of `head` to `<remote>/<branch>` starts, read from that
@@ -2750,41 +2851,49 @@ fn held_by(repo: &Repository, remote: &str) -> Option<RangeBase> {
 /// catch that (in the default setup the upstream is this same ref), so it
 /// isn't done.
 fn remote_base(repo: &Repository, remote: &str, branch: Option<&str>, head: Oid) -> Option<RangeBase> {
-    let held = held_by(repo, remote)?;
+    let held = held_refs(repo, remote)?;
     let tracked = branch
-        .and_then(|b| repo.find_reference(&format!("refs/remotes/{remote}/{b}")).ok())
-        .and_then(|r| r.peel_to_commit().ok())
-        .and_then(|tip| merge_base(repo, tip.id(), head));
-    Some(tracked.map_or(held, |mb| RangeBase::After(with_default_branch(repo, remote, mb))))
+        .and_then(|b| held.iter().find(|r| r.name == format!("refs/remotes/{remote}/{b}")))
+        .and_then(|tip| merge_base(repo, tip.commit, head));
+    Some(RangeBase::After(match tracked {
+        Some(mb) => with_default_branch(remote, &held, mb),
+        None => held.into_iter().map(|r| r.commit).collect(),
+    }))
 }
 
-/// `base` and the default branch of `remote` (`HEAD`, `main`, `master`): what
-/// a branch rebased onto it, or merged with it, has from there is on the
-/// remote as well.
-fn with_default_branch(repo: &Repository, remote: &str, base: Oid) -> Vec<Oid> {
-    let defaults = ["HEAD", "main", "master"].iter().filter_map(|b| repo.find_reference(&format!("refs/remotes/{remote}/{b}")).ok());
-    [base].into_iter().chain(defaults.filter_map(|r| Some(r.peel_to_commit().ok()?.id()))).collect()
+/// `base` and the default branch of `remote` (`HEAD`, `main`, `master`) among
+/// the refs it holds: what a branch rebased onto it, or merged with it, has
+/// from there is on the remote as well.
+fn with_default_branch(remote: &str, held: &[HeldRef], base: Oid) -> Vec<Oid> {
+    let defaults = ["HEAD", "main", "master"].map(|b| format!("refs/remotes/{remote}/{b}"));
+    [base].into_iter().chain(held.iter().filter(|r| defaults.contains(&r.name)).map(|r| r.commit)).collect()
 }
 
 /// The fallback base when the pushed-to ref doesn't exist yet (and the
 /// base of a PR or crew scan whose own base can't be resolved): the
 /// branch's upstream, else the remote's default branch. `None` when neither
-/// exists (the range then is every commit not on any remote ref).
+/// exists (the range then is every commit not on any remote ref). One that
+/// [`another_writes`] marks nothing: then it is what else the remote holds.
 fn push_base(repo: &Repository, head: Oid) -> Option<Vec<Oid>> {
     let branch = head_branch(repo);
+    // The name of the ref it is in the end: `origin/HEAD` stands for another.
+    let read = |r: git2::Reference| Some((String::from_utf8_lossy(r.name_bytes()).into_owned(), r.peel_to_commit().ok()?.id()));
     let upstream = branch
         .as_deref()
         .and_then(|b| repo.find_branch(b, git2::BranchType::Local).ok())
-        .and_then(|b| b.upstream().ok())
-        .and_then(|u| u.get().target());
-    let candidates = upstream.into_iter().chain(
-        ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
-            .iter()
-            .filter_map(|r| repo.revparse_single(r).ok().and_then(|o| o.peel_to_commit().ok()).map(|c| c.id())),
-    );
-    let base = candidates.into_iter().find_map(|c| merge_base(repo, c, head))?;
-    let remote = branch.and_then(|b| upstream_remote(repo, &b)).filter(|_| upstream.is_some());
-    Some(with_default_branch(repo, remote.as_deref().unwrap_or(PUSH_REMOTE), base))
+        .and_then(|b| read(b.upstream().ok()?.into_reference()));
+    let theirs = branch.and_then(|b| Some(repo.branch_upstream_remote(&format!("refs/heads/{b}")).ok()?.as_str().ok()?.to_string()));
+    let theirs = theirs.as_deref().unwrap_or(PUSH_REMOTE);
+    let remote = if upstream.is_some() && fetched(repo, theirs).is_some() { theirs } else { PUSH_REMOTE };
+    let defaults = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"];
+    let defaults = defaults.iter().filter_map(|r| read(repo.find_reference(r).ok()?.resolve().ok()?));
+    let mut candidates = upstream.into_iter().map(|u| (theirs, u)).chain(defaults.map(|d| (PUSH_REMOTE, d)));
+    let (whose, name, base) = candidates.find_map(|(whose, (name, c))| Some((whose, name, merge_base(repo, c, head)?)))?;
+    let held = held_refs(repo, remote).unwrap_or_default();
+    if name.starts_with("refs/remotes/") && another_writes(&fetches(repo), whose, &name) {
+        return Some(held.into_iter().map(|r| r.commit).collect());
+    }
+    Some(with_default_branch(remote, &held, base))
 }
 
 fn base_or_unpushed(base: Option<Vec<Oid>>) -> RangeBase {
@@ -2805,6 +2914,61 @@ pub fn push_files(path: &Path) -> AppResult<Collected> {
         .unwrap_or_else(|| base_or_unpushed(push_base(&repo, head)));
     let files = range_files(&repo, &[Range { base, tips: vec![head] }], Some(MAX_RANGE_COMMITS), &mut budget)?;
     Ok(budget.into_collected(files, "push"))
+}
+
+/// What a push sends, from the lines git gives its `pre-push` hook (#1914,
+/// [`crate::push_check::given`]): the commits the pushed refs reach that
+/// nothing the destination is known to hold reaches, each read as
+/// [`add_commit`] reads it, and a tag on a folder or a file read whole. Past a
+/// limit, or with something that can't be read, the scan is partial ("Not
+/// fully checked"), never clean; a walk that fails is too. The repository is
+/// read with `git2` only. One that `git2` can't open (its ids are SHA-256) is
+/// an `Err`, which the caller must take as "Not fully checked".
+pub fn given_files(path: &Path, given: &crate::push_check::given::Given) -> AppResult<Collected> {
+    let repo = crate::git_ops::open_repo(path)?;
+    let plan = crate::push_check::given::plan(&repo, given);
+    let mut budget = Budget::new();
+    for what in plan.unread {
+        budget.miss(what);
+    }
+    let range = Range { base: RangeBase::After(plan.held), tips: plan.tips.clone() };
+    let mut files = range_files(&repo, &[range], Some(MAX_RANGE_COMMITS), &mut budget).unwrap_or_else(|_| {
+        plan.tips.iter().for_each(|tip| budget.miss(format!("commit {tip}")));
+        Vec::new()
+    });
+    for (_, id) in &plan.trees {
+        let read = repo.find_tree(*id).map_err(failed).and_then(|tree| {
+            let diff = repo.diff_tree_to_tree(None, Some(&tree), Some(&mut opts())).map_err(failed)?;
+            collect_added(&repo, &diff, &Skip { merged: Vec::new(), only: &[] }, &mut files, &mut budget)
+        });
+        if read.is_err() {
+            budget.miss(format!("tree {id}"));
+        }
+    }
+    for (name, id) in &plan.blobs {
+        add_blob(&repo, name, *id, &mut files, &mut budget);
+    }
+    Ok(budget.into_collected(files, "push"))
+}
+
+/// A tag on a file: the blob read whole, as a new file named after its ref.
+fn add_blob(repo: &Repository, name: &str, id: Oid, files: &mut Vec<AddedFile>, budget: &mut Budget) {
+    let blob = repo.find_blob(id).ok().filter(|b| b.size() <= budget.left);
+    let patch = blob.as_ref().and_then(|b| git2::Patch::from_buffers(&[], None, b.content(), Some(Path::new(name)), Some(&mut opts())).ok());
+    let (Some(blob), Some(patch)) = (blob.as_ref(), patch) else {
+        budget.miss(format!("{name}@{id}"));
+        return;
+    };
+    let mut lines = Vec::new();
+    let read = each_added(&patch, |at, content| {
+        lines.push((at, String::from_utf8_lossy(content).trim_end_matches(['\n', '\r']).to_string()));
+        true
+    });
+    if read.is_err() {
+        budget.miss(format!("{name}@{id}"));
+    }
+    budget.left = budget.left.saturating_sub(blob.size());
+    files.push(AddedFile { path: name.to_string(), is_new: true, is_ref: true, lines, ..Default::default() });
 }
 
 /// The commits the refs `glob` matches point at. A ref that can't be read,
@@ -2842,8 +3006,9 @@ fn named_commits(repo: &Repository, word: &str) -> Vec<Oid> {
 
 /// Whether what `name` stands for is here before the command runs, or on
 /// `remote` already: HEAD, a commit id, a local branch or tag, one the command
-/// makes, or a ref of `remote`. After a fetch from another remote in the same
-/// command, any other name may bring commits the scan can't read yet.
+/// makes, or a ref of `remote` no other fetch writes. After a fetch from
+/// another remote in the same command, any other name may bring commits the
+/// scan can't read yet.
 fn known_here(repo: &Repository, name: &str, remote: &str, made: &[String]) -> bool {
     // A range is, when both its sides are.
     if let Some(dots) = name.as_bytes().windows(2).position(|w| w == [b'.'; 2]) {
@@ -2855,11 +3020,15 @@ fn known_here(repo: &Repository, name: &str, remote: &str, made: &[String]) -> b
     let holds = |prefix: &str| repo.find_reference(&format!("{prefix}{name}")).is_ok();
     let head = name == "@" || (name.ends_with("HEAD") && name != "FETCH_HEAD" && !name.contains('/'));
     let id = name.len() >= 7 && name.bytes().all(|b| b.is_ascii_hexdigit()) && repo.revparse_single(name).is_ok();
-    let theirs = name.strip_prefix("refs/remotes/").unwrap_or(name).starts_with(&format!("{remote}/"));
+    let fetches = fetches(repo);
+    let own = |name: &str| !another_writes(&fetches, remote, name);
+    let theirs = name.strip_prefix("refs/remotes/").unwrap_or(name);
+    let theirs = theirs.starts_with(&format!("{remote}/")) && own(&format!("refs/remotes/{theirs}"));
     head || id
         || theirs
         || made.iter().any(|m| m == name)
-        || ["refs/heads/", "refs/tags/", &format!("refs/remotes/{remote}/")].iter().any(|p| holds(p))
+        || ["refs/heads/", "refs/tags/"].iter().any(|p| holds(p))
+        || (holds(&format!("refs/remotes/{remote}/")) && own(&format!("refs/remotes/{remote}/{name}")))
         || (name.starts_with("refs/tags/") && holds(""))
 }
 
@@ -2877,7 +3046,7 @@ fn is_tracked(repo: &Repository, name: &str) -> bool {
 fn upstream_remote(repo: &Repository, branch: &str) -> Option<String> {
     let name = repo.branch_upstream_remote(&format!("refs/heads/{branch}")).ok()?;
     let name = name.as_str().ok()?.to_string();
-    held_by(repo, &name).is_some().then_some(name)
+    fetched(repo, &name).is_some().then_some(name)
 }
 
 /// What a push's source stands for, read before the command runs.
@@ -3067,10 +3236,14 @@ fn worktree_heads(repo: &Repository) -> Vec<Oid> {
 }
 
 /// The merge base of HEAD with `base` (resolved like the PR it opens:
-/// `pr_target`'s remote ref first, then the local name).
+/// `pr_target`'s remote ref first, then the local name). `None` when
+/// [`another_writes`] that ref, which may not be the PR's base.
 fn pr_merge_base(repo: &Repository, base: &str, head: Oid) -> Option<Oid> {
     let branch = crate::git_ops::current_branch(repo).unwrap_or_default();
     let target = crate::git_ops::pr_target(repo, base, &branch);
+    if target.base_remote.as_ref().is_some_and(|r| another_writes(&fetches(repo), r, &format!("refs/remotes/{r}/{}", target.base_branch))) {
+        return None;
+    }
     let mut refs: Vec<String> =
         target.base_remote.iter().map(|r| format!("{r}/{}", target.base_branch)).collect();
     refs.push(target.base_branch.clone());

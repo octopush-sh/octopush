@@ -9,8 +9,6 @@ import {
   Gauge,
   GitPullRequest,
   Hammer,
-  Lock,
-  PackageX,
   Shield,
   Ticket,
   Wrench,
@@ -66,22 +64,18 @@ interface Props {
 }
 
 type Step = 1 | 2 | 3;
-/** Code intents (build/fix) write to a worktree; non-code intents (review,
- *  probe — shown as Spike — and perf) never deliver: read-only by default (a
- *  `readonly` git-isolation enforced by the seatbelt sandbox), or a throwaway
- *  checkout that runs locally and ships nothing (`ephemeral`). */
+/** What the mission is for: a preset, never a permission (#2155). It picks
+ *  the crew the launcher starts on, a ticket's test brief and branch, and
+ *  whether Talk is offered a report at the end. `probe` shows as Spike. */
 export type Intent = "build" | "fix" | "review" | "probe" | "perf" | "test";
-/** Intents that don't deliver code — the wizard offers them Read-only (the
- *  default) or Runs locally, ships nothing, never a writer isolation. `perf`
- *  is a specialized probe (chase a regression). */
-const NO_SHIP_INTENTS: Intent[] = ["review", "probe", "perf"];
+/** Intents that end in a report. Each has a branch and a folder of its own, as
+ *  the preview under Branch says, so there is no Git fact to choose. */
+const REPORT_INTENTS: Intent[] = ["review", "probe", "perf", "test"];
 /** Card order for keyboard navigation. */
 const INTENT_ORDER: Intent[] = ["build", "fix", "review", "probe", "perf", "test"];
 /** The manual git-isolation choices. `pr` is derived (picking a PR), never a
  *  Listbox option — one state, two entry points. */
 type GitIsolation = "worktree" | "ephemeral";
-/** The Git choice of a review, spike or perf mission. */
-type NoShipGit = "readonly" | "ephemeral";
 
 /** The execution-isolation choices offered in the wizard. `container`/`cloud`
  *  arrive with later movements — zero dead options until they're real. */
@@ -121,9 +115,9 @@ const INTENT_META: Record<Intent, { icon: LucideIcon; title: string; desc: strin
   build: { icon: Hammer, title: "Build something new", desc: "A feature, a surface, a capability." },
   fix: { icon: Wrench, title: "Fix something broken", desc: "A bug, a regression, a rough edge." },
   review: { icon: Eye, title: "Review the work", desc: "Read the code and judge it." },
-  probe: { icon: FlaskConical, title: "Spike a question", desc: "Investigate, and prototype if it helps. Ships nothing." },
+  probe: { icon: FlaskConical, title: "Spike a question", desc: "Investigate, and prototype if it helps." },
   perf: { icon: Gauge, title: "Chase a regression", desc: "Profile it and find what got slow." },
-  test: { icon: ClipboardCheck, title: "Test a ticket", desc: "Build it, run it, ship nothing." },
+  test: { icon: ClipboardCheck, title: "Test a ticket", desc: "Build it, run it, report what you found." },
 };
 
 /** The step index in the sheet's header (spec §3.6). */
@@ -143,17 +137,6 @@ const GIT_OPTIONS: OptionItem<GitIsolation>[] = [
 const EXEC_OPTIONS: OptionItem<ExecIsolation>[] = [
   { value: "sandbox", label: "a sandbox", help: "Confines the agent's file writes to this workspace. Reads and network stay open. Free." },
   { value: "none", label: "this Mac", help: "The agent runs with your normal permissions. The default." },
-];
-
-/** What a "Test a ticket" mission may do, in full (the Ships nothing fact's
- *  popover). */
-const SHIPS_NOTHING =
-  "This workspace is thrown away when the mission is done. Talk's agents can build, run and edit config here. Octopush refuses the git pushes, pull requests, publishes, deploys, image pushes, cluster changes and remote shells their commands ask for. Talk runs plain commands only here, in a shell without your profile's aliases and functions: no shell expansions, nested shells or wrappers like sudo, env or xargs. Programs this workspace starts find git, gh and the publish and deploy tools on PATH behind the same check, in Talk, in crews and in zsh, bash, sh and dash terminals. In a fish terminal in Run, or one whose shell the barrier doesn't wrap, only git push is refused once the shell's startup files have run. Programs start without publish or deploy tokens or saved git credentials, so a private remote over https can't be fetched here. Package scripts under npm, pnpm and Yarn 1 meet the check too, and terminals already open restart behind it. Crews run here, without Codex stages or the pull request, merge and release roles; their API and Claude Code stages meet the same check. A program run by its full path, a script under Bun or a later Yarn, or a program that opens its own connection, isn't caught.";
-
-/** Git: the choice of a mission that never delivers (review, spike, perf). */
-const NO_SHIP_GIT_OPTIONS: OptionItem<NoShipGit>[] = [
-  { value: "readonly", label: "Read-only", help: "Its agents read the code and never modify it: enforced by the sandbox rather than asked of the agent. The default." },
-  { value: "ephemeral", label: "Runs locally, ships nothing", help: SHIPS_NOTHING },
 ];
 
 /** The sheet's text field (spec §3.6): 34px, the control edge, the ground. */
@@ -191,8 +174,6 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   const [prError, setPrError] = useState<string | null>(null);
   /** Manual git-isolation choice (overridden to `pr` when a PR is picked). */
   const [gitIsolation, setGitIsolation] = useState<GitIsolation>("worktree");
-  /** A review, spike or perf mission's Git choice: read-only unless chosen. */
-  const [noShipGit, setNoShipGit] = useState<NoShipGit>("readonly");
   /** Execution isolation — free security: sandbox confines the agent's writes. */
   const [execIsolation, setExecIsolation] = useState<ExecIsolation>("none");
   /** Base in effect before a PR retargeted it — restored when the chip clears. */
@@ -355,17 +336,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     setCreating(true);
     setError(null);
     // Picking a PR overrides the manual isolation choice — one effective value.
-    // Review, spike and perf missions never get a writer isolation (enforced
-    // in UI and backend): read-only, or a throwaway checkout that ships
-    // nothing. Testing a ticket is always a throwaway checkout. Either
-    // throwaway checkout of a PR starts from its head (the base).
-    const gitIso: string = NO_SHIP_INTENTS.includes(intent)
-      ? noShipGit
-      : intent === "test"
-        ? "ephemeral"
-        : fromPr
-          ? "pr"
-          : gitIsolation;
+    // A mission that ends in a report works on a branch of its own, from a PR
+    // too (its head is the base), so the PR's branch never moves.
+    const gitIso: string = REPORT_INTENTS.includes(intent) ? "ephemeral" : fromPr ? "pr" : gitIsolation;
     // The share list is a project setting the backend applies while it makes
     // the worktree, so it is saved first; a failed save stops here.
     const shareSpec = specFromRows(shareList);
@@ -391,9 +364,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
         setupScript,
         intent,
         gitIso,
-        // A read-only mission is sandboxed by its git isolation; a Runs in
-        // left over from the local choice doesn't apply.
-        gitIso === "readonly" ? "none" : execIsolation,
+        execIsolation,
       );
     } catch (e) {
       setError(String(e));
@@ -497,7 +468,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   }, [step]);
 
   // One fact's popover open at a time.
-  const [openFact, setOpenFact] = useState<"git" | "exec" | "ships" | null>(null);
+  const [openFact, setOpenFact] = useState<"git" | "exec" | null>(null);
   const closeFact = useCallback(() => setOpenFact(null), []);
   useEffect(() => setOpenFact(null), [step]);
 
@@ -516,8 +487,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
           shareList.filter((r) => r.kind === "link" && r.checked).map((r) => r.name),
         );
 
-  const noShip = NO_SHIP_INTENTS.includes(intent);
-  const readOnly = noShip && noShipGit === "readonly";
+  const reports = REPORT_INTENTS.includes(intent);
   const cancel = () => {
     if (!creating) onCancel();
   };
@@ -564,7 +534,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
           <FadeSwap swapKey={String(step)}>
             {step === 1 ? (
               <>
-                <Headline title="What is this mission about?" sub="The intent decides how its worktree is isolated." />
+                <Headline title="What is this mission about?" sub="It picks how the mission starts, never what its agents may do." />
                 <div role="radiogroup" aria-label="Intent" className="grid grid-cols-2 gap-2">
                   {INTENT_ORDER.map((key, i) => (
                     <IntentCard
@@ -666,53 +636,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                     value={base}
                     onSelect={setBase}
                   />
-                  {noShip ? (
-                    // Review, spike, perf: read-only (the default), or a
-                    // throwaway checkout that runs locally and ships nothing;
-                    // from a PR, either starts from its head.
-                    <SheetSelector
-                      icon={readOnly ? Lock : PackageX}
-                      label="Git"
-                      listLabel="Git: read-only or runs locally"
-                      value={noShipGit}
-                      options={NO_SHIP_GIT_OPTIONS}
-                      title={
-                        readOnly
-                          ? "Read-only: its agents read the code and never modify it, enforced by the sandbox rather than asked of the agent"
-                          : "Runs locally, ships nothing: a throwaway checkout its agents can build and run in"
-                      }
-                      tour={tourId("mission-git-local")}
-                      wide
-                      open={openFact === "git"}
-                      onToggle={() => setOpenFact((f) => (f === "git" ? null : "git"))}
-                      onClose={closeFact}
-                      onChoose={setNoShipGit}
-                    />
-                  ) : intent === "test" ? (
-                    <Fact
-                      icon={Lock}
-                      label="Git"
-                      value="Ships nothing"
-                      title="Runs locally, ships nothing. What that allows"
-                      popLabel="Runs locally, ships nothing"
-                      tour={tourId("mission-ships-nothing")}
-                      wide
-                      open={openFact === "ships"}
-                      onToggle={() => setOpenFact((f) => (f === "ships" ? null : "ships"))}
-                      onClose={closeFact}
-                    >
-                      {/* A scrolling region the keyboard can reach: Tab lands on
-                          it, and the arrows scroll it. */}
-                      <div
-                        role="region"
-                        aria-label="What a mission that ships nothing allows"
-                        tabIndex={0}
-                        className={`max-h-[176px] overflow-y-auto rounded-control pr-1 text-[12px] leading-[1.5] text-octo-sage ${FOCUS_RING}`}
-                      >
-                        <p className="m-0">{SHIPS_NOTHING}</p>
-                      </div>
-                    </Fact>
-                  ) : fromPr ? (
+                  {reports ? null : fromPr ? (
                     <Fact
                       icon={GitPullRequest}
                       label="Git"
@@ -737,20 +661,18 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                       onChoose={setGitIsolation}
                     />
                   )}
-                  {!readOnly && (
-                    <SheetSelector
-                      icon={Shield}
-                      label="Runs in"
-                      listLabel="Execution isolation"
-                      value={execIsolation}
-                      options={EXEC_OPTIONS}
-                      title="Runs in: where the agent's commands run"
-                      open={openFact === "exec"}
-                      onToggle={() => setOpenFact((f) => (f === "exec" ? null : "exec"))}
-                      onClose={closeFact}
-                      onChoose={setExecIsolation}
-                    />
-                  )}
+                  <SheetSelector
+                    icon={Shield}
+                    label="Runs in"
+                    listLabel="Execution isolation"
+                    value={execIsolation}
+                    options={EXEC_OPTIONS}
+                    title="Runs in: where the agent's commands run"
+                    open={openFact === "exec"}
+                    onToggle={() => setOpenFact((f) => (f === "exec" ? null : "exec"))}
+                    onClose={closeFact}
+                    onChoose={setExecIsolation}
+                  />
                 </div>
               </>
             ) : (
@@ -1011,7 +933,6 @@ function SheetSelector<T extends string>({
   options,
   title,
   tour,
-  wide,
   open,
   onToggle,
   onClose,
@@ -1024,8 +945,6 @@ function SheetSelector<T extends string>({
   options: readonly OptionItem<T>[];
   title: string;
   tour?: string;
-  /** An option's help is a paragraph: the wider popover. */
-  wide?: boolean;
   open: boolean;
   onToggle: () => void;
   onClose: () => void;
@@ -1043,23 +962,20 @@ function SheetSelector<T extends string>({
         title={title}
         popLabel={label}
         tour={tour}
-        wide={wide}
         open={open}
         onToggle={onToggle}
         onClose={onClose}
       >
-        <div className={wide ? "max-h-[232px] overflow-y-auto pr-1" : undefined}>
-          <OptionList
-            options={options}
-            value={value}
-            ariaLabel={listLabel}
-            onChoose={(v) => {
-              onClose();
-              onChoose(v);
-              wrap.current?.querySelector<HTMLElement>('[aria-haspopup="dialog"]')?.focus();
-            }}
-          />
-        </div>
+        <OptionList
+          options={options}
+          value={value}
+          ariaLabel={listLabel}
+          onChoose={(v) => {
+            onClose();
+            onChoose(v);
+            wrap.current?.querySelector<HTMLElement>('[aria-haspopup="dialog"]')?.focus();
+          }}
+        />
       </Fact>
     </div>
   );

@@ -34,6 +34,7 @@ const PENDING: StatusStyle = { word: "Unknown", tone: "text-octo-mute", Icon: Ci
 
 /** The rows a tour can point at. */
 const ROW_TOUR: Partial<Record<ReadinessCheck["id"], string>> = {
+  "claude-settings": tourId("settings-readiness-claude-settings"),
   disk: tourId("settings-readiness-disk"),
   codex: tourId("settings-readiness-codex"),
   models: tourId("settings-readiness-models"),

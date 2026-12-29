@@ -1333,23 +1333,24 @@ fn bad_request_text(text: &str) -> bool {
 }
 
 /// Whether `text` is the API refusing a request for its data retention: a
-/// 400 that names data retention (or zero data retention, ZDR). Pure.
+/// line that is a 400 and names data retention (or zero data retention,
+/// ZDR). Words spread over several lines don't count (#2093). Pure.
 pub(crate) fn retention_refused_text(text: &str) -> bool {
     static RETENTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\bdata[- ]retention\b|\bZDR\b").expect("retention pattern")
     });
-    bad_request_text(text) && RETENTION.is_match(text)
+    text.lines().any(|l| bad_request_text(l) && RETENTION.is_match(l))
 }
 
-/// Whether `text` is the API refusing a request's thinking setting: a 400
-/// that names thinking and `disabled` or `between_tools`. Pure.
+/// Whether `text` is the API refusing a request's thinking setting: a line
+/// that is a 400 and names thinking and `disabled` or `between_tools`. Pure.
 pub(crate) fn thinking_refused_text(text: &str) -> bool {
     static THINKING: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bthinking\b").expect("thinking pattern"));
     static SETTING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\bdisabled\b|\bbetween_tools\b").expect("thinking setting pattern")
     });
-    bad_request_text(text) && THINKING.is_match(text) && SETTING.is_match(text)
+    text.lines().any(|l| bad_request_text(l) && THINKING.is_match(l) && SETTING.is_match(l))
 }
 
 /// Mark `outcome` as refused by the rule of the model its alias moved to: a
@@ -1360,10 +1361,32 @@ pub(crate) fn thinking_refused_text(text: &str) -> bool {
 /// stage asked for (`requested`). The session and spend are kept. A budget
 /// or turn stop and every other named halt keep their own cause. Pure.
 pub(crate) fn apply_model_rule_refused(
+    outcome: StageOutcome,
+    requested: &str,
+    ran_model: Option<&str>,
+    evidence: &str,
+) -> StageOutcome {
+    model_rule_refused(outcome, requested, ran_model, evidence, true)
+}
+
+/// [`apply_model_rule_refused`] for a stage with no `result` line, judged on
+/// `stderr` alone: its error may be the last lines of the stage's own
+/// stream, the agent's words, not the API's (#2093). Pure.
+pub(crate) fn apply_model_rule_refused_by_stderr(
+    outcome: StageOutcome,
+    requested: &str,
+    ran_model: Option<&str>,
+    stderr: &str,
+) -> StageOutcome {
+    model_rule_refused(outcome, requested, ran_model, stderr, false)
+}
+
+fn model_rule_refused(
     mut outcome: StageOutcome,
     requested: &str,
     ran_model: Option<&str>,
     evidence: &str,
+    judge_error: bool,
 ) -> StageOutcome {
     if outcome.status != StageStatus::Failed || outcome.cli.plan_limit.is_some() {
         return outcome;
@@ -1381,6 +1404,8 @@ pub(crate) fn apply_model_rule_refused(
         || is_account_switch_refused(error)
         || is_skill_prompt_failed(error)
         || is_gateway_key_refused(error)
+        || is_output_lost(error)
+        || is_inner_sandbox_off(error)
         // The stage stopped before Claude Code started: no request was sent.
         || crate::orchestrator::launch::is_repo_hooks_on(error)
         || is_model_rule_refused(error);
@@ -1388,7 +1413,7 @@ pub(crate) fn apply_model_rule_refused(
         return outcome;
     }
     let model = ran_model.filter(|m| !m.trim().is_empty()).unwrap_or(requested);
-    let said = |f: fn(&str) -> bool| f(error) || f(evidence);
+    let said = |f: fn(&str) -> bool| (judge_error && f(error)) || f(evidence);
     let (line, marker) = if runs_opus_5_6(model) && said(retention_refused_text) {
         (OPUS_RETENTION_REFUSED_LINE, OPUS_RETENTION_REFUSED)
     } else if runs_sonnet_5_6(model) && said(thinking_refused_text) {
@@ -3111,6 +3136,78 @@ fn outcome_of_result(
 /// denied separately ([`review_disallowed_tools`]).
 pub const REVIEW_DISALLOWED_TOOLS: &str = "Write,Edit,MultiEdit,NotebookEdit";
 
+/// Every MCP tool, of every server, denied to a read-only Claude stage
+/// (#2044). The API substrate offers a reader only the tools a server marks
+/// `readOnlyHint` (`runner::stage_mcp_offer`); Claude Code can't tell which
+/// tools of the repo's `.mcp.json` or the user's servers only read, so none
+/// is offered. Claude Code's permission docs: "`"mcp__*"` matches every MCP
+/// tool across all servers", and such a deny holds "in every permission
+/// mode, including `bypassPermissions`"
+/// (<https://code.claude.com/docs/en/agent-sdk/permissions>).
+/// `ReadMcpResourceTool` isn't an `mcp__` tool and stays, so resource reads
+/// still work. A Claude stage chooses no MCP servers of its own yet (the
+/// builder's field is off on CLI stages), so there are none to keep.
+pub const MCP_TOOLS_DENY_RULE: &str = "mcp__*";
+
+/// The journal's line at the start of a read-only Claude stage (#2044).
+pub const READ_ONLY_MCP_OFF: &str =
+    "MCP tools are off for this read-only Claude stage; Claude Code can't tell which ones only read.";
+
+/// [`READ_ONLY_MCP_OFF`], naming the servers withheld when any is known
+/// ([`withheld_mcp_servers`]). Pure.
+pub fn read_only_mcp_notice(withheld: &[String]) -> String {
+    if withheld.is_empty() {
+        return READ_ONLY_MCP_OFF.to_string();
+    }
+    format!("{READ_ONLY_MCP_OFF} Withheld: {}.", withheld.join(", "))
+}
+
+/// The MCP servers a read-only Claude stage in `worktree` goes without: those
+/// of the repo's `.mcp.json` (`repo_mcp`) and, from Claude Code's state file
+/// (`claude_state`, `~/.claude.json`), the user's own and the ones it keeps
+/// for this folder. Sorted, each once; a text that isn't JSON names none.
+/// Servers a plugin brings aren't named, though they are withheld too. Pure.
+pub fn withheld_mcp_servers(repo_mcp: &str, claude_state: &str, worktree: &str) -> Vec<String> {
+    fn names(servers: Option<&Value>, out: &mut Vec<String>) {
+        if let Some(Value::Object(m)) = servers {
+            out.extend(m.keys().cloned());
+        }
+    }
+    let parse = |text: &str| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok();
+    let mut out = Vec::new();
+    if let Some(repo) = parse(repo_mcp) {
+        names(repo.get("mcpServers"), &mut out);
+    }
+    if let Some(state) = parse(claude_state) {
+        names(state.get("mcpServers"), &mut out);
+        let here = worktree.trim_end_matches('/');
+        names(state.get("projects").and_then(|p| p.get(here)).and_then(|p| p.get("mcpServers")), &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Claude Code's state file, which holds the user's MCP servers:
+/// `.claude.json` in `config_dir` (the raw `CLAUDE_CONFIG_DIR`) when that is
+/// an absolute path, else in `home`. Pure.
+pub fn claude_state_path(config_dir: Option<&str>, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    match config_dir.filter(|d| d.starts_with('/')) {
+        Some(dir) => Some(std::path::Path::new(dir).join(".claude.json")),
+        None => home.map(|h| h.join(".claude.json")),
+    }
+}
+
+/// [`withheld_mcp_servers`] for `worktree` on this Mac, read-only; a file
+/// that is missing or can't be read names none. Blocking.
+pub fn withheld_mcp_servers_in(worktree: &std::path::Path) -> Vec<String> {
+    let repo = std::fs::read_to_string(worktree.join(".mcp.json")).unwrap_or_default();
+    let state = claude_state_path(stage_env_value("CLAUDE_CONFIG_DIR").as_deref(), dirs::home_dir().as_deref())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    withheld_mcp_servers(&repo, &state, &worktree.to_string_lossy())
+}
+
 /// Everything a read-only (review-kind worktree) Claude stage is denied:
 /// [`REVIEW_DISALLOWED_TOOLS`] plus one `Bash(git <sub>:*)` rule per
 /// [`GIT_WRITE_SUBCOMMANDS`](crate::orchestrator::read_only::GIT_WRITE_SUBCOMMANDS)
@@ -3155,7 +3252,8 @@ pub const ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 pub const WORKTREE_TOOLS: &[&str] = &["EnterWorktree", "ExitWorktree"];
 
 /// The one `--disallowedTools` value for a Claude CLI stage: the question
-/// tool and the worktree tools, plus the review denial on a read-only stage.
+/// tool and the worktree tools, plus the review denial and every MCP tool
+/// ([`MCP_TOOLS_DENY_RULE`]) on a read-only stage.
 pub fn cli_disallowed_tools(read_only: bool) -> String {
     let mut tools: String = std::iter::once(ASK_USER_QUESTION_TOOL)
         .chain(WORKTREE_TOOLS.iter().copied())
@@ -3164,6 +3262,8 @@ pub fn cli_disallowed_tools(read_only: bool) -> String {
     if read_only {
         tools.push(',');
         tools.push_str(&review_disallowed_tools());
+        tools.push(',');
+        tools.push_str(MCP_TOOLS_DENY_RULE);
     }
     tools
 }
@@ -3384,7 +3484,7 @@ pub const SHIP_GUARD_LABEL: &str =
 
 /// The start of a Claude stage's error when its ship-nothing guard can't run.
 pub const SHIP_GUARD_UNAVAILABLE: &str =
-    "This mission ships nothing, and the stage's ship-nothing guard can't run, so the stage didn't start";
+    "This run ships nothing, and the stage's ship-nothing guard can't run, so the stage didn't start";
 
 /// The launch line's note on a Claude stage whose project turned skill shell
 /// commands off ([`disable_skill_shell`]).
@@ -5740,6 +5840,9 @@ pub(crate) struct Answers {
     /// The verdict is a PASS from before the latest answer, which gives none.
     /// What brought a later turn was running then, so it doesn't count alone.
     pub(crate) early_pass: bool,
+    /// The latest answer's own text, and [`Self::answered`] before it.
+    own: Option<String>,
+    before: Option<String>,
 }
 
 impl Answers {
@@ -5753,10 +5856,29 @@ impl Answers {
         let text = |line: &str| serde_json::from_str::<Value>(line).ok().as_ref().and_then(answer_text);
         if let (Some(own), Some(all)) = (text(line), text(&joined)) {
             self.early_pass = parse_verdict(&own).is_none() && parse_verdict(&all) == Some(ReviewVerdict::Pass);
-            self.answered = Some(joined.clone());
+            self.before = self.answered.replace(joined.clone());
+            self.own = Some(own);
         }
         self.line = Some(joined);
     }
+
+    /// What [`keeping_answer`] keeps of a stage that ended as `outcome`: not
+    /// the latest answer when `outcome` failed over its very text (Claude
+    /// Code's limit notice, sent as a success), only the answers before it.
+    pub(crate) fn kept(&self, outcome: &StageOutcome) -> Option<String> {
+        match &self.own {
+            Some(own) if outcome.status == StageStatus::Failed && failure_says(outcome, own) => self.before.clone(),
+            _ => self.answered.clone(),
+        }
+    }
+}
+
+/// `text` is what failed `outcome` is about: its own text, or the last lines
+/// of its error (`apply_plan_limit` puts the notice there). Pure.
+fn failure_says(outcome: &StageOutcome, text: &str) -> bool {
+    let text = text.trim();
+    let error = outcome.error.as_deref().unwrap_or_default().trim_end();
+    !text.is_empty() && (outcome.artifact.text.trim() == text || error == text || error.ends_with(&format!("\n{text}")))
 }
 
 /// The hand-off of a Claude stage that ran another turn after a `result`
@@ -5814,10 +5936,12 @@ pub(crate) fn with_greater_spend(mut out: StageOutcome, other: &StageOutcome) ->
 /// stays failed for its own reason, and keeps that answer and its session, for
 /// the person to accept or resume, and the greater spend. An `early` answer's
 /// PASS is withdrawn. One that finished and only lost its session already
-/// holds its answer. Pure.
+/// holds its answer. An answer that is the failure's own text (a limit notice
+/// sent as a success) is no answer. Pure.
 pub(crate) fn keeping_answer(mut outcome: StageOutcome, answer: Option<StageOutcome>, early: bool) -> StageOutcome {
     let broke = outcome.status == StageStatus::Failed && !outcome.error.as_deref().is_some_and(is_session_not_saved);
-    let Some(answer) = answer.filter(|a| broke && a.status == StageStatus::Done) else { return outcome };
+    let answers = |a: &StageOutcome| a.status == StageStatus::Done && !failure_says(&outcome, &a.artifact.text);
+    let Some(answer) = answer.filter(|a| broke && answers(a)) else { return outcome };
     let withdrawn = early && answer.verdict == Some(crate::orchestrator::types::ReviewVerdict::Pass);
     let answer = with_background_notes(answer, None, withdrawn);
     outcome = with_greater_spend(outcome, &answer);
@@ -6617,6 +6741,13 @@ impl CliRunner {
                 emitter.notice(&note);
             }
         }
+        // A read-only Claude stage gets no MCP tool (#2044); the journal names
+        // the servers it goes without, so a quiet reviewer has a reason.
+        if dialect == CliDialect::Claude && read_only && !resuming {
+            let ws = ctx.workspace_path.clone();
+            let withheld = tokio::task::spawn_blocking(move || withheld_mcp_servers_in(&ws)).await.unwrap_or_default();
+            emitter.notice(&read_only_mcp_notice(&withheld));
+        }
         if let (LocalPorts::TooOld(block), false) = (local_ports, resuming) {
             emitter.notice(&local_ports_too_old_notice(block));
         }
@@ -6900,8 +7031,8 @@ impl CliRunner {
         };
         // What the stage had answered, for one that ends failed after it.
         let known_secrets = || crate::secret_scan::known_secrets_from(&crate::settings::load_settings().unwrap_or_default());
-        let answered = || {
-            let line = answers.lock().answered.clone()?;
+        let answered = |outcome: &StageOutcome| {
+            let line = answers.lock().kept(outcome)?;
             parse_cli_result_redacting(&line, true, stage.artifact_kind.clone(), "", &known_secrets()).ok()
         };
         let on_long_wait = |wait: LongWait| emitter.notice(&wait.notice());
@@ -6944,7 +7075,8 @@ impl CliRunner {
                     let work = background.lock();
                     work.running() || work.turn_open()
                 };
-                return Ok(keeping_answer(out, answered(), early));
+                let answer = answered(&out);
+                return Ok(keeping_answer(out, answer, early));
             }
         };
         // An empty resume is never trusted, even when the stream already
@@ -7161,7 +7293,8 @@ impl CliRunner {
                             outcome.verdict = None;
                         }
                         let outcome = with_background_notes(apply_question_guard(outcome), cut, early_pass);
-                        Ok(keeping_answer(outcome, answered(), true))
+                        let answer = answered(&outcome);
+                        Ok(keeping_answer(outcome, answer, true))
                     }
                     Err(_) => Ok(failed_stage(&format!(
                         "claude produced no parseable result: {}",
@@ -7225,7 +7358,7 @@ impl CliRunner {
                         stage_has_custom_base_url(),
                     );
                     let ran = out.cli.ran_model.clone();
-                    Ok(apply_model_rule_refused(out, &stage.agent_model, ran.as_deref(), &stderr_out))
+                    Ok(apply_model_rule_refused_by_stderr(out, &stage.agent_model, ran.as_deref(), &stderr_out))
                 }
             },
         }
@@ -7958,5 +8091,66 @@ mod model_rule_tests {
         let mut done = failed_stage(RETENTION);
         done.status = StageStatus::Done;
         assert_eq!(apply_model_rule_refused(done, "opus", None, RETENTION).status, StageStatus::Done);
+    }
+
+    #[test]
+    fn with_no_result_only_stderr_is_judged() {
+        // Empty stderr: the error is the stage's own stream, the agent's words (#2093).
+        for (tail, model) in [
+            ("Seeded 400 rows for the data-retention job", "opus"),
+            ("Status 400: I was thinking the button is disabled", "sonnet"),
+        ] {
+            let out = claude_no_result_stage(
+                &failure_detail("", tail),
+                model,
+                &std::collections::HashMap::new(),
+                false,
+                None,
+            );
+            let error = out.error.clone().unwrap();
+            let out = apply_model_rule_refused_by_stderr(out, model, None, "");
+            assert_eq!(out.error.as_deref(), Some(error.as_str()), "{model}");
+        }
+        // Stderr with the API's refusal still counts.
+        let no_result = || claude_no_result_stage("", "opus", &std::collections::HashMap::new(), false, None);
+        assert!(is_opus_retention_refused(
+            apply_model_rule_refused_by_stderr(no_result(), "opus", None, RETENTION).error.as_deref().unwrap()
+        ));
+        assert!(is_sonnet_thinking_refused(
+            apply_model_rule_refused_by_stderr(no_result(), "sonnet", None, THINKING).error.as_deref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn the_words_count_only_on_one_line() {
+        let error = "API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\"}}";
+        let stderr = "wrote 400 lines\ndata retention check ok";
+        assert!(!retention_refused_text(stderr));
+        let out = apply_model_rule_refused(failed_stage(error), "opus", None, stderr);
+        assert_eq!(out.error.as_deref(), Some(error));
+        let stderr = "wrote 400 lines\nthinking: the toggle is disabled";
+        assert!(!thinking_refused_text(stderr));
+        let out = apply_model_rule_refused(failed_stage(error), "sonnet", None, stderr);
+        assert_eq!(out.error.as_deref(), Some(error));
+        // The fixtures, alone or among other stderr lines, are still each rule.
+        assert!(retention_refused_text(RETENTION));
+        assert!(thinking_refused_text(THINKING));
+        assert!(retention_refused_text(&format!("starting\n{RETENTION}\nexiting")));
+        assert!(thinking_refused_text(&format!("starting\n{THINKING}\nexiting")));
+    }
+
+    #[test]
+    fn lost_output_and_inner_sandbox_off_keep_their_cause() {
+        let lost = claude_no_result_stage("", "opus", &std::collections::HashMap::new(), true, Some("2.1.300"));
+        let lost_error = lost.error.clone().unwrap();
+        assert!(is_output_lost(&lost_error));
+        for (model, stderr) in [("opus", RETENTION), ("sonnet", THINKING)] {
+            let out = apply_model_rule_refused_by_stderr(lost.clone(), model, None, stderr);
+            assert_eq!(out.error.as_deref(), Some(lost_error.as_str()), "{model}");
+            let off = name_inner_sandbox_off(failed_stage(stderr), true);
+            let off_error = off.error.clone().unwrap();
+            assert!(is_inner_sandbox_off(&off_error));
+            assert_eq!(apply_model_rule_refused(off, model, None, stderr).error, Some(off_error), "{model}");
+        }
     }
 }

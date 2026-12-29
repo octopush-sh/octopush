@@ -9,17 +9,17 @@
 use crate::error::{AppError, AppResult};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Git, with no hook and no file monitor of the repository's: a snapshot
-/// needs neither.
 fn git(ws: &Path, index: Option<&Path>, args: &[&str]) -> AppResult<std::process::Output> {
-    let mut cmd = Command::new("git");
-    cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]).args(args).current_dir(ws);
-    if let Some(idx) = index {
-        cmd.env("GIT_INDEX_FILE", idx);
-    }
-    cmd.output().map_err(|e| AppError::Other(format!("git {args:?}: {e}")))
+    let mut cmd = match index {
+        Some(idx) => {
+            let mut cmd = crate::own_git::own_git(ws);
+            cmd.env("GIT_INDEX_FILE", idx);
+            cmd
+        }
+        None => crate::own_git::on_index(ws),
+    };
+    cmd.args(args).output().map_err(|e| AppError::Other(format!("git {args:?}: {e}")))
 }
 
 fn ok(out: &std::process::Output, what: &str) -> AppResult<()> {
