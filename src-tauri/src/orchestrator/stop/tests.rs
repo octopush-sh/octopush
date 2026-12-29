@@ -17,14 +17,16 @@ const BASE: &str = "claude-haiku-4-5";
 const STRONG: &str = "claude-sonnet-5-5";
 const STOPPED: &str = "stopped by the director — review the work journal, then accept, re-run, or abort";
 
-/// Stands in for `claude`: its `n`th start is logged with its model, then
-/// does what `n.sh` says. `work` answers once and goes on until stopped.
+/// Stands in for `claude`: its `n`th start is logged with its model, its
+/// arguments and what it read, then does what `n.sh` says. `work` answers
+/// once and goes on until stopped.
 const CLAUDE: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 [ "$1" = --version ] && exit 1
 n=$(( $(cat "$here/starts" 2>/dev/null | wc -l) + 1 ))
 model=$(printf '%s\n' "$@" | sed -n '/^--model$/{n;p;}')
 echo "$model" >> "$here/starts"
+printf '%s\n' "$@" > "$here/$n.args"
 cat > "$here/$n.in"
 result() { printf '{"type":"result","subtype":"%s","is_error":%s,"result":"%s","session_id":"sess-%s","total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1}}\n' "$1" "$2" "$3" "$n"; }
 ok() { result success false "${1:-did it}"; }
@@ -180,6 +182,38 @@ impl Crew {
     }
     fn run_cost(&self) -> f64 {
         self.db.lock().get_run(&self.run).unwrap().unwrap().cost_usd
+    }
+    /// What the `n`th start of `claude` read, and its arguments, one a line.
+    fn told(&self, n: usize) -> (String, String) {
+        let read = |what: &str| std::fs::read_to_string(self.bin.path().join(format!("{n}.{what}"))).unwrap();
+        (read("in"), read("args"))
+    }
+    /// The app quits on the first event that is the moment, while `drive`
+    /// goes on: the drive ends there, its processes with it, and the next
+    /// launch repairs the run.
+    fn quit_when(&self, moment: Moment, drive: impl std::future::Future<Output = AppResult<RunStatus>>) {
+        let came = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&came);
+        *self.finger.on.lock() = Some(Box::new(move |event: &str| {
+            if moment(event) {
+                seen.store(true, Ordering::Relaxed);
+            }
+            false
+        }));
+        let quit = self.on(async {
+            let moment = async {
+                while !came.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = drive => false,
+                _ = moment => true,
+            }
+        });
+        self.finger.on.lock().take();
+        assert!(quit, "the drive ended first: {:?}", self.left(0));
+        assert_eq!(self.db.lock().recover_interrupted_runs().unwrap(), 1);
     }
 }
 
@@ -654,4 +688,83 @@ async fn the_stop_button_answers_once_a_detached_worker_took_it() {
     };
     let (taken, answered) = tokio::join!(worker, button);
     assert!(answered > taken);
+}
+
+/// A review that sends Implement back by itself.
+fn sending_back() -> StageDraft {
+    StageDraft {
+        loop_target_position: Some(0),
+        loop_max_iterations: 2,
+        loop_mode: Some("auto".into()),
+        ..stage("code_review", STRONG, "cli", &[0])
+    }
+}
+
+const CHANGES: &str = "ok 'Rename it.\\nVERDICT: CHANGES_REQUESTED'";
+const PASSES: &str = "ok 'Good.\\nVERDICT: PASS'";
+
+/// The findings a review sent back reach the next start of the stage, never
+/// a session from before them (#1975): Stop lands before the start they were
+/// sent to.
+#[test]
+fn findings_sent_back_go_with_the_next_start_after_a_stop_before_it() {
+    let c = crew(&[stage("implement", BASE, "cli", &[]), sending_back()], &["ok", CHANGES, "ok", PASSES], false);
+    let implement = c.stage(0).id;
+    let starts = std::sync::atomic::AtomicUsize::new(0);
+    let sent_back = move |event: &str| {
+        event.contains("\"reset\":true") && event.contains(&implement) && starts.fetch_add(1, Ordering::Relaxed) == 1
+    };
+    assert_eq!(c.drive_stopped_when(Box::new(sent_back), "the start the findings were sent to"), RunStatus::Paused);
+    assert_eq!((c.starts().len(), c.left(0)), (2, failed(STOPPED)));
+    assert_eq!(c.resume(0), RunStatus::Completed);
+    let (told, args) = c.told(3);
+    assert!(told.contains("Rename it."), "{told}");
+    assert!(!args.contains("--resume"), "the session from before the findings doesn't go on: {args}");
+}
+
+/// The same when the app quits while that start is at work, once its session
+/// reported context: what it was told went with the process.
+#[test]
+fn findings_sent_back_go_with_the_next_start_after_a_quit() {
+    let c = crew(&[stage("implement", BASE, "cli", &[]), sending_back()], &["ok", CHANGES, "work", "ok", PASSES], false);
+    c.quit_when(holds("working 3"), c.orch.run_to_pause(&c.run));
+    // The reading the app keeps from the stage's stream (`PersistingSink`).
+    c.db.lock().set_run_stage_context(&c.stage(0).id, 1_000, Some(200_000)).unwrap();
+    assert_eq!(c.left(0), failed(Db::INTERRUPTED_STAGE_ERROR));
+    assert_eq!(c.resume(0), RunStatus::Completed);
+    let (told, args) = c.told(4);
+    assert!(told.contains("Rename it."), "{told}");
+    assert!(!args.contains("--resume"), "{args}");
+}
+
+/// A Claude plan limit stops the start the findings were sent to after it
+/// took them: its own session goes on, the one that has them.
+#[test]
+fn findings_sent_back_stay_with_the_session_a_plan_limit_parked() {
+    let c = crew(&[stage("implement", BASE, "cli", &[]), sending_back()], &["ok", CHANGES, "wall", "ok", PASSES], false);
+    assert_eq!(c.on(c.orch.run_to_pause(&c.run)).unwrap(), RunStatus::Paused);
+    assert!(c.told(3).0.contains("Rename it."), "{}", c.told(3).0);
+    assert_eq!(c.resume(0), RunStatus::Completed);
+    let (_, args) = c.told(4);
+    assert!(args.contains("--resume\nsess-3\n"), "{args}");
+}
+
+/// The director's answers to a stage's question reach its next start when
+/// Stop lands before the start they were sent to (#1975).
+#[test]
+fn answers_go_with_the_next_start_after_a_stop_before_it() {
+    let question = json!({ "summary": "Which store?", "questions": [{ "question": "SQLite or Postgres?", "recommendedDefault": "SQLite" }] });
+    let ask = json!({ "id": "q1", "type": "function", "function": { "name": "ask_director", "arguments": question.to_string() } });
+    let asks = says(json!({ "role": "assistant", "content": null, "tool_calls": [ask] }), "tool_calls");
+    let (base, asked) = model_server(vec![asks, answers("did it")]);
+    let (c, _config) = api_crew(&base, &[api_stage("implement", &[])]);
+    assert_eq!(c.on(c.orch.run_to_pause(&c.run)).unwrap(), RunStatus::Paused);
+    assert!(c.stage(0).blocked_questions.is_some(), "it asked");
+    *c.finger.on.lock() = Some(holds("\"reset\":true"));
+    let answer = CheckpointAction::AnswerBlocker { answers: vec!["MariaDB".into()], source: None };
+    assert_eq!(c.decide(0, answer), RunStatus::Paused);
+    assert_eq!((c.left(0), asked.lock().len()), (failed(STOPPED), 1));
+    assert_eq!(c.resume(0), RunStatus::Completed);
+    let again = asked.lock()[1].clone();
+    assert!(again.contains("Director: MariaDB"), "{again}");
 }

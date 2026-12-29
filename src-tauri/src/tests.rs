@@ -15268,6 +15268,53 @@ mod orchestrator_tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_start_after_a_stopped_answer_carries_the_answers_and_what_came_before() {
+        // #1975: Implement, sent back with findings, asks; the director
+        // answers and the resume is stopped before it starts, so it can't
+        // continue that session. The fresh start that follows a Resume gets
+        // the answers and the findings the session had.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (orch, run_id, db) = scripted_cli_run(
+            ScriptedRunner {
+                step: |n| match n {
+                    2 => (
+                        StageStatus::Done,
+                        None,
+                        Some(BlockedAsk {
+                            summary: "which db?".into(),
+                            questions: vec![BlockedQuestion {
+                                question: "SQLite or Postgres?".into(),
+                                why_blocked: "both fit".into(),
+                                recommended_default: "SQLite".into(),
+                            }],
+                        }),
+                        Some("sess-a"),
+                    ),
+                    3 => (StageStatus::Failed, Some(crate::orchestrator::runner::unfinished_stage_error(true, 0)), None, None),
+                    _ => (StageStatus::Done, None, None, Some("sess-b")),
+                },
+                cost: |n| if n == 3 { 0.0 } else { 0.01 },
+                seen: Arc::clone(&seen),
+            },
+            true,
+        );
+        orch.run_to_pause(&run_id).await.unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::SendBack { feedback: Some("rename the column".into()) }).await.unwrap();
+        orch.resolve_checkpoint(&run_id, CheckpointAction::AnswerBlocker { answers: vec!["MariaDB".into()], source: None })
+            .await
+            .unwrap();
+        let stage = db.lock().list_run_stages(&run_id).unwrap()[0].clone();
+        assert_eq!((stage.status.as_str(), stage.session_id.as_deref()), ("failed", None));
+        orch.resolve_checkpoint(&run_id, CheckpointAction::Resume { max_turns_override: None }).await.unwrap();
+        let seen = seen.lock();
+        assert_eq!(seen[3].resume_session.as_deref(), Some("sess-a"), "the answers went to the asking session");
+        assert_eq!(seen[4].resume_session, None, "it starts fresh");
+        let fb = seen[4].feedback.clone().unwrap_or_default();
+        assert!(fb.contains("rename the column") && fb.contains("Director: MariaDB"), "{fb}");
+        assert_eq!(db.lock().get_stage_resume_feedback(&stage.id).unwrap(), None, "it is in the prompt now");
+    }
+
+    #[tokio::test]
     async fn a_plain_resume_of_a_refused_stage_keeps_what_the_refused_one_carried() {
         // #1530: no surface offers a plain Resume on this halt, but the
         // command still takes one. It never passes the flag, and it loses
