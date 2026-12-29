@@ -1,6 +1,6 @@
 /**
  * The header's sandbox toggle (#1230): turning it off asks first, turning it
- * on doesn't, and a read-only mission's forced sandbox shows and stays on.
+ * on doesn't. Whatever the mission is for, it's the person's to choose (#2155).
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
@@ -18,8 +18,7 @@ beforeEach(() => {
   useMissionsStore.setState({ setExecIsolation });
 });
 
-const mount = (execIsolation: string, gitIsolation = "worktree") =>
-  render(<HeaderSandbox missionId="m1" execIsolation={execIsolation} gitIsolation={gitIsolation} />);
+const mount = (execIsolation: string) => render(<HeaderSandbox missionId="m1" execIsolation={execIsolation} />);
 
 describe("HeaderSandbox", () => {
   it("turning the sandbox off asks first, and only the confirmation changes the mission", async () => {
@@ -65,11 +64,11 @@ describe("HeaderSandbox", () => {
     const view = mount("sandbox");
     fireEvent.click(screen.getByRole("button", { name: "Sandbox on" }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
-    view.rerender(<HeaderSandbox missionId="m2" execIsolation="sandbox" gitIsolation="worktree" />);
+    view.rerender(<HeaderSandbox missionId="m2" execIsolation="sandbox" />);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("button", { name: "Let its agents write outside the workspace" })).toBeNull();
     // Back on m1, it doesn't come back by itself.
-    view.rerender(<HeaderSandbox missionId="m1" execIsolation="sandbox" gitIsolation="worktree" />);
+    view.rerender(<HeaderSandbox missionId="m1" execIsolation="sandbox" />);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(setExecIsolation).not.toHaveBeenCalled();
   });
@@ -86,19 +85,8 @@ describe("HeaderSandbox", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("a read-only mission shows its forced sandbox, says why, and can't turn it off", () => {
-    mount("none", "readonly");
-    const shield = screen.getByRole("button", { name: "Sandbox on" });
-    expect(shield).toHaveAttribute("title", SANDBOX_TITLES.forced);
-    expect(SANDBOX_TITLES.forced).toMatch(/^Read-only mission: .*The sandbox is always on\.$/);
-    expect(shield).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(shield);
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(setExecIsolation).not.toHaveBeenCalled();
-  });
-
   it("shows nothing without a mission", () => {
-    render(<HeaderSandbox missionId={null} execIsolation="sandbox" gitIsolation={null} />);
+    render(<HeaderSandbox missionId={null} execIsolation="sandbox" />);
     expect(screen.queryByRole("button")).toBeNull();
   });
 

@@ -85,6 +85,11 @@ describe("RunControlBar", () => {
       expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent)).toEqual(buttons);
       expect(container.querySelector(".octo-stage-pulse")).toBeNull();
     }
+    // A plan limit's marker is the app's, never the director's to read.
+    rerender(bar({ status: "failed", error: "Paused by your Claude plan — the 5-hour window is used up until it resets.\n(plan_limit)" }, ["Build the API"]));
+    expect(container).toHaveTextContent("Paused by your Claude plan — the 5-hour window is used up until it resets.");
+    expect(container.innerHTML).not.toContain("plan_limit");
+    expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent)).toEqual(["Abort"]);
     fireEvent.click(screen.getByRole("button", { name: "Abort" }));
     fireEvent.click(screen.getByRole("button", { name: "Abort the run" }));
     expect(h.onAbort).toHaveBeenCalled();

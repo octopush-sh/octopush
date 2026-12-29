@@ -373,7 +373,6 @@ A setting whose value is one of a list, read at rest and changed one click away 
 
 - **At rest:** the option's own icon if it has one (the mode's `Eye` / `Hand` / `PencilLine`), else the selector's; the value in sans 12.5 ivory; the chevron. The key starts the accessible name (`Effort: Standard`) and heads the popover in the label voice.
 - **The options:** a radiogroup, one tab stop; a brass check on the current one (the popover's one brass, with the open icon), the label in sans 13 ivory and one line of help in sage under it; a longer tooltip on each. The arrows move and wrap (Home / End jump) and never choose; Space, Enter or a click chooses, closes and gives the focus back to the selector. ↑ / ↓ on the closed selector opens it.
-- **Locked:** a value the user can't change now (Plan only under a read-only mission) is the same 28px line with a `Lock`, `aria-disabled`, the reason as its title, and no popover.
 - The model picker is a selector drawn by `ModelPicker variant="fact"` (`Cpu`, the model's name, the chevron), because its list is long and lives in a portal; `factTriggerClass(open)` gives it the same frame.
 
 ### Sheets, dialogs and palettes (Atelier, refined, #1352 PR 13)
@@ -1580,7 +1579,7 @@ Spec §3.6, §3.7, §4.6. The wizard sheet pattern, as `MissionCreator` draws it
 - **Focus across steps:** a step change never drops the focus to the page: the sheet (`tabIndex=-1`) holds it while the body crossfades, then the step's first field takes it on mount. A key hint like ↵ always sits in a mono `<kbd>`.
 - **A popover that only explains** and scrolls makes its scroll area a named region with `tabIndex=0`, so the keyboard can reach and scroll it.
 - **Choice cards (§3.7):** one radiogroup with one tab stop; each card on the sheet's ground (`bg`), 10px, `hairline-soft`, `border-strong` on hover; chosen: `brass-dim` edge, `brass-ghost` ground, brass icon. Title sans 13.5/600 with a 15px icon, one line of sage help, the key in a mono corner on `panel-2`.
-- **Facts row:** keyed facts with a chevron (`Fact` + `OptionList`), one popover at a time, rising above. A fact that can't change is a chip (`Read-only`) or a fact whose popover only explains (`Ships nothing`, `wide`).
+- **Facts row:** keyed facts with a chevron (`Fact` + `OptionList`), one popover at a time, rising above. A fact that can't change is a chip (`PR #42 head`); one that says nothing the sheet doesn't say already is left out.
 - **Switch rows:** inside a `hairline-soft` card with no lift: the mono name over one sans line of help, the `Switch` at the right.
 
 ### Direct mode — canvas patterns

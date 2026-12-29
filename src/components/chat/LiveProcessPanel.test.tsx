@@ -60,6 +60,7 @@ function proc(over: Partial<BackgroundProcess> = {}): BackgroundProcess {
     exitCode: null,
     stopped: false,
     lost: false,
+    unknown: false,
     threadId: "t-1",
     workspaceId: "w-1",
     endedAt: null,

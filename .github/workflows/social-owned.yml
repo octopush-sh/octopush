@@ -6,7 +6,8 @@
 #            releases and the earlier owned posts, and writes
 #            social-owned.json (3–5 posts) → issue "Owned posts YYYY-MM-DD"
 #            in octopush-web, and each post as a DRAFT in Buffer
-#   release  the same for the release just promoted (1–2 posts)
+#   release  the same for the release just promoted (1–2 posts); promote.yml
+#            starts it with the version it promoted
 #   seed     no agent: files the hand-written first batch
 #            (scripts/routines/owned-seed.json) the same way
 #   clips    preview only: records every clip of owned-media.json and keeps
@@ -36,11 +37,10 @@ on:
     - cron: "30 11 * * 1"
     # Backup: `check` skips a scheduled run when this week's issue exists.
     - cron: "10 16 * * 1"
-  # promote.yml edits the release with GITHUB_TOKEN, which fires no `release`
-  # event; its completion does reach workflow_run.
-  workflow_run:
-    workflows: [promote]
-    types: [completed]
+  # After a promotion, promote.yml's `release-posts` job dispatches this with
+  # the version. No event could: a promotion the digest started runs on
+  # GITHUB_TOKEN, and GitHub emits neither `release` nor workflow_run for what
+  # that token does; a dispatch is the exception (#1930).
   workflow_dispatch:
     inputs:
       mode:
@@ -53,6 +53,10 @@ on:
         type: choice
         options: [weekly, release]
         default: weekly
+      version:
+        description: the version just promoted (X.Y.Z), set by promote.yml; the kind is then release, and nothing is filed if that release has its posts
+        type: string
+        required: false
 
 permissions:
   contents: read   # the checkout and the app's public releases
@@ -72,12 +76,12 @@ jobs:
   # `npm ci` and a browser on main's own code. Its only token is the read-only
   # GITHUB_TOKEN, in the release lookup before any dependency is installed.
   record:
-    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'agent' }}
-      KIND: ${{ github.event_name == 'workflow_run' && 'release' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'agent' && inputs.kind) || 'weekly' }}
+      KIND: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'agent' && (inputs.version && 'release' || inputs.kind) || 'weekly' }}
       PLAYWRIGHT_VERSION: "1.64.1"
     steps:
       - uses: actions/checkout@v7
@@ -93,10 +97,16 @@ jobs:
         if: env.KIND == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::latest release tag '$tag' is not vX.Y.Z"; exit 1; }
+          # A promotion names its version: it must be the stable release.
+          if [ -n "$VERSION" ]; then
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be X.Y.Z"; exit 1; }
+            [ "$tag" = "v$VERSION" ] || { echo "::error::v$VERSION is not the latest stable release ($tag is)"; exit 1; }
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Get ready to record
@@ -144,12 +154,12 @@ jobs:
     # branch (whose owned.mjs could be anything) is refused. It runs whether or
     # not the clips recorded: without them the posts go out as text.
     needs: record
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && (github.event_name != 'workflow_dispatch' || inputs.mode != 'clips') }}
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.mode != 'clips') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'agent' }}
-      KIND: ${{ github.event_name == 'workflow_run' && 'release' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'agent' && inputs.kind) || 'weekly' }}
+      KIND: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'agent' && (inputs.version && 'release' || inputs.kind) || 'weekly' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -164,10 +174,16 @@ jobs:
         if: env.KIND == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::latest release tag '$tag' is not vX.Y.Z"; exit 1; }
+          # A promotion names its version: it must be the stable release.
+          if [ -n "$VERSION" ]; then
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be X.Y.Z"; exit 1; }
+            [ "$tag" = "v$VERSION" ] || { echo "::error::v$VERSION is not the latest stable release ($tag is)"; exit 1; }
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Web token (check and context — revoked before the agent)
@@ -195,13 +211,15 @@ jobs:
           OCTOPUSH_WEB_TOKEN: ${{ steps.read-token.outputs.token }}
           OCTOPUSH_APP_BOT_LOGIN: ${{ steps.read-token.outputs.app-slug && format('{0}[bot]', steps.read-token.outputs.app-slug) || '' }}
           TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ inputs.version }}
         # 0 = go · 1 = already filed (a manual run still goes: it comments on
-        # that issue) · 3 = no rulebook on octopush-web main · else = fail.
+        # that issue; one with a version doesn't, so a promotion's second start
+        # files nothing twice) · 3 = no rulebook on octopush-web main · else = fail.
         run: |
           rc=0; node scripts/routines/owned.mjs check "$KIND" $TAG || rc=$?
           case "$rc" in
             0) echo "go=1" >> "$GITHUB_OUTPUT" ;;
-            1) if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "manual run: adding to the existing issue"; echo "go=1" >> "$GITHUB_OUTPUT"; fi ;;
+            1) if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ -z "$VERSION" ]; then echo "manual run: adding to the existing issue"; echo "go=1" >> "$GITHUB_OUTPUT"; fi ;;
             3) echo "::warning title=rulebook::the marketing rulebook is not on octopush-web main — nothing filed" ;;
             *) echo "::error title=check::owned.mjs check failed (exit $rc)"; exit 1 ;;
           esac

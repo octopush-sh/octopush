@@ -748,8 +748,13 @@ impl TranscriptIngestor {
             }
             keys
         };
-        let db = self.db.lock();
-        for (id, project_id, path) in db.list_workspace_paths()? {
+        // The disk is read with the database free: an old folder's volume may
+        // not answer, and nothing else waits for that (#2080).
+        let (workspaces, sessions) = {
+            let db = self.db.lock();
+            (db.list_workspace_paths()?, db.list_sessions()?)
+        };
+        for (id, project_id, path) in workspaces {
             for key in keys_for(&path) {
                 targets.entry(key).or_insert_with(|| Target {
                     cwd: path.clone(),
@@ -760,7 +765,7 @@ impl TranscriptIngestor {
             }
         }
         // Sessions are listed most-recently-active first.
-        for s in db.list_sessions()? {
+        for s in sessions {
             for key in keys_for(&s.project_root) {
                 let entry = targets.entry(key).or_insert_with(|| Target {
                     cwd: s.project_root.clone(),
@@ -771,7 +776,7 @@ impl TranscriptIngestor {
                 }
                 if entry.workspace_id.is_none() {
                     // A session opened on a workspace's worktree: attribute to it.
-                    if let Some((ws, pid)) = db.workspace_by_path(&s.project_root)? {
+                    if let Some((ws, pid)) = self.db.lock().workspace_by_path(&s.project_root)? {
                         entry.workspace_id = Some(ws);
                         entry.project_id = Some(pid);
                     }

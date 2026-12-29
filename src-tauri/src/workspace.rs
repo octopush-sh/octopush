@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 
 use crate::db::{Db, WorkspaceRow};
 use crate::error::{AppError, AppResult};
+use crate::same_folder::Here;
 
 
 /// The longest branch the app derives from a task. Mirrors the frontend's
@@ -48,6 +49,11 @@ const STOPWORDS: &[&str] = &[
     "lets", "some", "new", "app", "apps", "application", "project", "program",
     "software", "tool", "thing", "something", "which", "can", "will", "should",
     "us",
+    "de", "del", "la", "las", "el", "los", "lo", "un", "una", "unos", "unas",
+    "para", "por", "que", "con", "en", "al", "y", "o", "mi", "mis", "tu", "tus",
+    "su", "sus", "se", "te", "como", "quiero", "necesito", "crear", "crea",
+    "hacer", "haz", "construir", "construye", "nueva", "nuevo", "aplicacion",
+    "proyecto", "programa", "herramienta", "algo",
 ];
 
 /// Cut a `-`-joined slug to at most `max` characters on a word boundary —
@@ -65,10 +71,36 @@ pub fn shorten_slug(slug: &str, max: usize) -> String {
     cut.trim_end_matches('-').to_string()
 }
 
-/// Lowercase, then ASCII letters and digits only, at most 24 — the
-/// frontend's `cleanToken`, in that order (`İstanbul` → `istanbul`).
+/// A Latin letter Unicode NFD doesn't split into a base letter and a mark,
+/// spelled the usual plain way — the frontend's `PLAIN_LETTERS`.
+fn plain_letter(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ß' => "ss",
+        'ø' => "o",
+        'ł' => "l",
+        'æ' => "ae",
+        'œ' => "oe",
+        'đ' | 'ð' => "d",
+        'þ' => "th",
+        'ı' => "i",
+        _ => return None,
+    })
+}
+
+/// Lowercase, NFD with those letters spelled plain, then ASCII letters and
+/// digits only (the marks NFD split off go with the rest), at most 24 — the
+/// frontend's `cleanToken`, in that order (`İstanbul` → `istanbul`,
+/// `página` → `pagina`, `straße` → `strasse`).
 fn clean_token(t: &str) -> String {
-    t.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect()
+    use unicode_normalization::UnicodeNormalization;
+    let mut out = String::new();
+    for c in t.to_lowercase().nfd() {
+        match plain_letter(c) {
+            Some(s) => out.push_str(s),
+            None => out.push(c),
+        }
+    }
+    out.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect()
 }
 
 /// The first `n` significant words of a text (filler dropped), or its first
@@ -572,6 +604,46 @@ pub fn lock_managed_worktrees(db: &Mutex<Db>) -> usize {
     locked
 }
 
+/// The live workspace whose worktree is the folder `path`, by id: for a caller
+/// that has a folder and no workspace's id. A folder is the same however it is
+/// written (`same_folder::Here`). Of two, the one that writes it as `path` does,
+/// else the one made first.
+pub fn live_at(db: &Mutex<Db>, path: &str) -> AppResult<Option<String>> {
+    let rows = db.lock().workspace_folders()?;
+    Ok(Here::new(path).first(rows.iter().filter(|row| !row.archived).map(|row| (row.worktree.as_str(), row.id.clone()))))
+}
+
+/// Whether the folder `path` is some workspace's worktree, an archived one's
+/// too, or can't be ruled out: what is kept for the folder stays.
+pub fn is_a_worktree(db: &Mutex<Db>, path: &str) -> bool {
+    let rows = db.lock().workspace_folders();
+    rows.map_or(true, |rows| Here::new(path).first(rows.iter().map(|row| (row.worktree.as_str(), ()))).is_some())
+}
+
+/// The project the folder `path` belongs to: a live workspace's, else an
+/// archived one's, else the one opened at that folder.
+pub fn project_at(db: &Mutex<Db>, path: &str) -> AppResult<Option<String>> {
+    let (rows, projects) = {
+        let db = db.lock();
+        (db.workspace_folders()?, db.project_folders()?)
+    };
+    let mut here = Here::new(path);
+    let mut of_workspace = |archived: bool| {
+        here.first(rows.iter().filter(|row| row.archived == archived).map(|row| (row.worktree.as_str(), &row.project_id)))
+    };
+    let project = of_workspace(false).or_else(|| of_workspace(true));
+    Ok(project.or_else(|| here.first(projects.iter().map(|(id, path)| (path.as_str(), id)))).cloned())
+}
+
+/// Remove what the sandbox keeps for the folder of a workspace that was just
+/// deleted (`remove`), unless another workspace still has the same folder, an
+/// archived one too (it can be restored).
+pub fn remove_kept_for(db: &Mutex<Db>, folder: Option<String>, remove: impl FnOnce(String)) {
+    if let Some(folder) = folder.filter(|folder| !is_a_worktree(db, folder)) {
+        remove(folder);
+    }
+}
+
 fn canonical_or(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
@@ -625,6 +697,20 @@ mod tests {
             assert!(out.len() <= BRANCH_NAME_MAX.max(key.map_or(0, str::len)), "{out}");
             assert!(!out.ends_with('-'));
         }
+    }
+
+    #[test]
+    fn clean_token_keeps_an_accented_letter_as_its_plain_one() {
+        assert_eq!(clean_token("página"), "pagina");
+        assert_eq!(clean_token("Diseño"), "diseno");
+        assert_eq!(clean_token("über"), "uber");
+        assert_eq!(clean_token("Straße"), "strasse");
+        assert_eq!(clean_token("Ørsted"), "orsted");
+        assert_eq!(clean_token("Łódź"), "lodz");
+        assert_eq!(clean_token("Æsir"), "aesir");
+        assert_eq!(clean_token("東京"), "");
+        assert_eq!(pick_words("Quiero una aplicación para la lista de compras con mi familia", 4), ["lista", "compras", "familia"]);
+        assert_eq!(pick_words("Build me an iOS app to track my daily tasks", 4), ["ios", "track", "daily", "tasks"]);
     }
 
     #[test]

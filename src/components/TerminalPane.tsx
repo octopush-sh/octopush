@@ -12,13 +12,10 @@ import { joinWrappedRows } from "../lib/talkContext";
 import { activatePathLink, activateWebLink, pathLinksAt } from "../lib/terminalPathLinks";
 import type {
   PtyAttentionEvent,
-  PtyBarrierEvent,
-  PtyBarrierProofEvent,
   PtyDataEvent,
   PtyExitEvent,
   PtyForegroundEvent,
   PtyReattachedEvent,
-  PtyRestartedEvent,
   PtySettledEvent,
 } from "../lib/types";
 import { useAttentionStore } from "../stores/attentionStore";
@@ -94,72 +91,6 @@ export function cellHeightOf(term: Terminal): number | null {
 // brief mid-task quiet gap doesn't flicker it off. A re-busy within the window
 // cancels the pending idle.
 const BUSY_OFF_LINGER_MS = 1500;
-
-/** The line a pane shows when its shell was restarted behind the process
- *  barrier (`pty://restarted`, #1275). */
-export const RESTARTED_NOTE =
-  "[restarted behind the process barrier: this workspace's mission now ships nothing]";
-
-/** What still holds in a ship-nothing terminal the barrier isn't proven in. */
-const STILL_REFUSED = "git push is still refused; gh and the publish and deploy tools may run unchecked here.";
-
-/** The line a pane shows for its shell's barrier proof (`pty://barrier`,
- *  #1787), or null for none: a proven shell is quiet, unless it proves itself
- *  after the pane said it wasn't. A sign-in setting its startup files kept
- *  (#1790) is said beside any verdict: the barrier holds without it. */
-export function barrierLine(ev: PtyBarrierProofEvent): string | null {
-  const lines = [proofLine(ev), blindsLine(ev.blinds ?? 0)].filter((line) => line !== null);
-  return lines.length > 0 ? lines.join(" ") : null;
-}
-
-function blindsLine(blinds: number): string | null {
-  if (blinds < 1) return null;
-  const [settings, them] = blinds === 1 ? ["1 sign-in setting isn't", "it"] : [`${blinds} sign-in settings aren't`, "them"];
-  return (
-    `[${settings} held: this shell's startup files mark ${them} readonly, so cargo, glab or podman may use your sign-in ` +
-    `when they run outside Octopush's check. Take the readonly off ${them} there.]`
-  );
-}
-
-function proofLine(ev: PtyBarrierProofEvent): string | null {
-  switch (ev.state) {
-    case "proven":
-      return ev.late ? "[process barrier proven.]" : null;
-    case "fell": {
-      const still = ev.pushHeld ? STILL_REFUSED : "git push, gh and the publish and deploy tools may run unchecked here.";
-      return `[process barrier not held: after this shell's startup files, ${ev.missing ?? "something is missing"}. ${still}]`;
-    }
-    case "unproven":
-      return `[process barrier not proven: this shell hasn't reported after its startup files. ${STILL_REFUSED}]`;
-    case "replaced":
-      return "[process barrier not proven: this terminal's shell was replaced by another program.]";
-    default:
-      return null;
-  }
-}
-
-/** The line a pane shows as a ship-nothing terminal's shell starts, when this
- *  Mac has a tool that finds no sign-in there (`pty://barrier`, `blinded`,
- *  #1790): which, and what to do. */
-export function blindedNote(tools: string[]): string {
-  const one = tools.length === 1;
-  const names = one ? tools[0] : `${tools.slice(0, -1).join(", ")} and ${tools[tools.length - 1]}`;
-  return (
-    `[${names} ${one ? "finds" : "find"} no sign-in here outside Octopush's check, such as by full path: this mission ships nothing. ` +
-    `Run ${one ? "it" : "them"} by name, and a call the check allows uses your own.]`
-  );
-}
-
-/** The line a pane shows when its terminal's shell is one the process
- *  barrier has no wrapper for (`pty://barrier`, `unwrapped`, #1786): what
- *  still holds there, and what its startup files can undo. */
-export function barrierNote(shell: string): string {
-  return (
-    `[process barrier: this terminal runs ${shell}. git push is refused here. ` +
-    "gh and the publish and deploy tools are checked only while the barrier's folder stays first on PATH, " +
-    `and ${shell}'s startup files can move it. A zsh, bash, sh or dash terminal puts it back first after its startup files.]`
-  );
-}
 
 interface Props {
   /** Stable terminal record id — used as React key; never changes for this tab. */
@@ -686,12 +617,7 @@ export function TerminalPane({
     // PTY → term (listens on the global event bus; filters by session id).
     let unlistenData: UnlistenFn | undefined;
     let unlistenExit: UnlistenFn | undefined;
-    let unlistenRestarted: UnlistenFn | undefined;
     let unlistenReattached: UnlistenFn | undefined;
-    let unlistenBarrier: UnlistenFn | undefined;
-    // The last barrier state this pane wrote a line for, so each shows once
-    // per shell; a restart starts a new shell.
-    let barrierShown: string | null = null;
 
     const markOutput = () => {
       if (hasOutputRef.current) return;
@@ -804,65 +730,6 @@ export function TerminalPane({
       unlistenExit = u;
     });
 
-    // Whether this pane said what the barrier holds in the shell it started
-    // or attached to (`pty://barrier`).
-    let barrierTold = false;
-
-    // A terminal of a workspace whose mission ships nothing that ran from
-    // before the posture changed: the backend replaced its shell with a fresh
-    // one behind the process barrier, where the old one sat (#1275). The
-    // output that follows is the new shell's, which may be told what the
-    // barrier holds in it again (`pty://barrier`, below).
-    listen<PtyRestartedEvent>("pty://restarted", (ev) => {
-      if (ev.payload.sessionId !== ptySessionIdRef.current) return;
-      markOutput();
-      term.writeln(`\r\n\x1b[2;37m${RESTARTED_NOTE}\x1b[0m`);
-      barrierShown = null;
-      barrierTold = false;
-      // A fresh shell holds the terminal: no agent from before holds it.
-      useTerminalsStore.getState().setJob(workspaceIdRef.current, ev.payload.sessionId, null);
-    }).then((u) => {
-      unlistenRestarted = u;
-    });
-
-    // What the process barrier holds in this ship-nothing terminal's shell.
-    // `unwrapped` (#1786): the shell, as the OS says it runs, is one the
-    // barrier has no wrapper for; say what still holds there, once per shell.
-    // The backend reads it on the sweep's pass and sends it once per shell
-    // and attachment; its name is one of the shells it knows.
-    // `blinded` (#1790): the tools on this Mac that find no sign-in in the
-    // shell that just started; sent once per start.
-    // A proof (#1787): what the shell proved once its startup files ran; one
-    // line when it isn't held, isn't proven, or was replaced, and when it
-    // proves itself late. The line is all it does: a proof never restarts a
-    // terminal.
-    listen<PtyBarrierEvent>("pty://barrier", (ev) => {
-      const p = ev.payload;
-      if (p.sessionId !== ptySessionIdRef.current) return;
-      if (p.state === "unwrapped") {
-        if (barrierTold || !/^[a-z0-9]+$/.test(p.shell)) return;
-        barrierTold = true;
-        markOutput();
-        term.writeln(`\r\n\x1b[2;37m${barrierNote(p.shell)}\x1b[0m`);
-        return;
-      }
-      if (p.state === "blinded") {
-        const tools = p.tools.filter((tool) => /^[a-z-]+$/.test(tool));
-        if (tools.length === 0) return;
-        markOutput();
-        term.writeln(`\r\n\x1b[2;37m${blindedNote(tools)}\x1b[0m`);
-        return;
-      }
-      if (p.state === barrierShown) return;
-      const line = barrierLine(p);
-      barrierShown = p.state;
-      if (!line) return;
-      markOutput();
-      term.writeln(`\r\n\x1b[2;37m${line}\x1b[0m`);
-    }).then((u) => {
-      unlistenBarrier = u;
-    });
-
     // Fired by the backend when spawn_or_attach chose the reattach path.
     listen<PtyReattachedEvent>("pty://reattached", (ev) => {
       if (ev.payload.sessionId !== ptySessionIdRef.current) return;
@@ -950,8 +817,6 @@ export function TerminalPane({
     // never a raw error line inside the terminal.
     const spawn = () => {
       jobSeen = false;
-      barrierTold = false;
-      barrierShown = null;
       ipc.spawnOrAttachTerminal(terminalId, workspacePath, label).then(
         (result) => {
           if (cancelled) return;
@@ -995,8 +860,6 @@ export function TerminalPane({
       ro.disconnect();
       unlistenData?.();
       unlistenExit?.();
-      unlistenRestarted?.();
-      unlistenBarrier?.();
       unlistenReattached?.();
       unlistenAttention?.();
       unlistenSettled?.();
