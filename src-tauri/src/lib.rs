@@ -598,12 +598,8 @@ pub fn run() {
             commands::claude_user_hooks_off_note,
             commands::claude_user_settings_note,
             commands::codex_trust_note,
-<<<<<<< HEAD
             commands::codex_service_tier_note,
-||||||| 8ef23cbd
-=======
             commands::claude_withheld_mcp_servers,
->>>>>>> origin/main
             commands::repo_hooks_notice,
             commands::repo_hooks_halt_notice,
             commands::acknowledge_repo_hooks,

@@ -3492,13 +3492,7 @@ pub async fn get_run(
 
 /// What [`get_run`] answers, from the store alone.
 pub(crate) async fn run_detail(store: &parking_lot::Mutex<crate::db::Db>, run_id: &str) -> AppResult<serde_json::Value> {
-<<<<<<< HEAD
-    let (run, stages, unreported, (ran, tiers), (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
-||||||| 8ef23cbd
-    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), posture, first_build, journal, ends_with, earlier_loops) = {
-=======
-    let (run, stages, unreported, ran, (refused, evidence), (contexts, compacts), (posture, by_routine), first_build, journal, ends_with, earlier_loops) = {
->>>>>>> origin/main
+    let (run, stages, unreported, (ran, tiers), (refused, evidence), (contexts, compacts), (posture, by_routine), first_build, journal, ends_with, earlier_loops) = {
         let db = store.lock();
         let run = db.get_run(run_id)?;
         let first_build = match &run {
@@ -11059,7 +11053,6 @@ pub async fn codex_trust_note(workspace_path: String) -> AppResult<Option<CodexT
     .map_err(|e| AppError::Other(format!("codex trust task failed: {e}")))
 }
 
-<<<<<<< HEAD
 /// Direct launcher, for a crew with a Codex stage: the amber line naming the
 /// service tier Codex's config layers set (a trusted `workspace_path`'s
 /// `.codex/config.toml` included) and the file it comes from, which leaves
@@ -11072,9 +11065,9 @@ pub async fn codex_service_tier_note(workspace_path: Option<String>) -> AppResul
         crate::codex_service_tier::tier_note(&crate::codex_service_tier::user_codex_service_tier(ws.as_deref()))
     })
     .await
-        .map_err(|e| AppError::Other(format!("codex service tier task failed: {e}")))
-||||||| 8ef23cbd
-=======
+    .map_err(|e| AppError::Other(format!("codex service tier task failed: {e}")))
+}
+
 /// The MCP servers a read-only Claude Code stage in this workspace goes
 /// without (#2044): the repo's `.mcp.json` and the user's own, from Claude
 /// Code's state file. Read-only; empty when there are none or they can't be read.
@@ -11085,7 +11078,6 @@ pub async fn claude_withheld_mcp_servers(workspace_path: String) -> AppResult<Ve
     })
     .await
     .map_err(|e| AppError::Other(format!("MCP server read failed: {e}")))
->>>>>>> origin/main
 }
 
 #[derive(serde::Serialize, Clone, Debug, PartialEq)]
