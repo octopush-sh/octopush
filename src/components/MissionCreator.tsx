@@ -125,6 +125,10 @@ const EXEC_OPTIONS: OptionItem<ExecIsolation>[] = [
   { value: "none", label: "this Mac", help: "The agent runs with your normal permissions. The default." },
 ];
 
+/** How long Begin does nothing once a repo's own script is on screen: longer
+ *  than a double click. */
+const READ_MOMENT_MS = 1000;
+
 /** The sheet's text field (spec §3.6): 34px, the control edge, the ground. */
 const FIELD =
   "h-[34px] w-full rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 text-[13px] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass";
@@ -170,16 +174,34 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
 
   /** What the sheet still has to read before a mission can begin on what it
    *  shows: the branches (the base) and the repo's own setup script. */
-  const [branchesRead, setBranchesRead] = useState(false);
+  const [branchesRead, setBranchesRead] = useState<"reading" | "read" | "failed">("reading");
   const [setupRead, setSetupRead] = useState(
     () => !wantsConductorPrefill(useCompanionPrefs.getState().setupScriptByProject[projectId]),
   );
-  const ready = branchesRead && setupRead && fetchingPr === null;
-  /** Begin was pressed before all of it was read: it begins once it is. */
+  const ready = branchesRead !== "reading" && setupRead && fetchingPr === null;
+  /** Begin was pressed before all of it was read: it begins once it is, if
+   *  nothing on the sheet has changed since (`edit`). */
   const [waiting, setWaiting] = useState(false);
-  /** Something the person hasn't seen came in meanwhile (a setup script, a
-   *  pull request that couldn't be fetched): the mission waits for them. */
-  const heldRef = useRef(false);
+  /** What came in while it waited that the person hasn't seen, and that takes
+   *  a Begin of its own: the repo's setup script, or a pull request that
+   *  couldn't be fetched. */
+  const heldRef = useRef<"script" | "pr" | null>(null);
+  /** Begin was held for the repo's script, which then takes the focus. */
+  const [heldForScript, setHeldForScript] = useState(false);
+  /** Begin does nothing before this time (`performance.now`): Infinity from
+   *  when the repo's script comes in until it is on screen, then a moment
+   *  more, so the second press of a double click never passes it unread. */
+  const readUntilRef = useRef(0);
+  /** A Begin that waits was for what the sheet said when it was pressed: any
+   *  change by the person takes it back, going back to the purpose included. */
+  const edit =
+    <A extends unknown[]>(change: (...args: A) => void) =>
+    (...args: A) => {
+      setWaiting(false);
+      setHeldForScript(false);
+      change(...args);
+    };
+  const goTo = edit(setStep);
 
   const create = useWorkspaceStore((s) => s.create);
 
@@ -198,7 +220,8 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
         // It came with the repo, and the person may never have read it: it is
         // shown, not summed up, before it can run.
         setSetupOpen(true);
-        heldRef.current = true;
+        heldRef.current = "script";
+        readUntilRef.current = Infinity;
       })
       .catch(() => {})
       .finally(() => {
@@ -226,18 +249,24 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     };
   }, [projectId]);
 
+  /** The fetch the From row waits for; a base chosen meanwhile drops it. */
+  const prFetchRef = useRef(0);
   async function handlePickPr(pr: PrInfo) {
+    const fetch = ++prFetchRef.current;
+    setWaiting(false);
     setPrError(null);
     setFetchingPr(pr);
     try {
       await ipc.ensurePrBranch(projectPath, pr.number, pr.headRefName);
     } catch (e) {
-      setPrError(String(e));
-      heldRef.current = true;
-      return;
-    } finally {
+      if (fetch !== prFetchRef.current) return;
       setFetchingPr(null);
+      setPrError(String(e));
+      heldRef.current = "pr";
+      return;
     }
+    if (fetch !== prFetchRef.current) return;
+    setFetchingPr(null);
     // The head ref now exists locally — offer it in the picker too.
     setBranches((cur) => (cur.includes(pr.headRefName) ? cur : [...cur, pr.headRefName]));
     setTask((cur) => (cur.trim() ? cur : pr.title));
@@ -253,9 +282,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
       .then((b) => {
         setBranches(b.local);
         setRemoteBranches(b.remote);
+        setBranchesRead("read");
       })
-      .catch(() => {})
-      .finally(() => setBranchesRead(true));
+      .catch(() => setBranchesRead("failed"));
   }, [projectPath]);
 
   // Where the new branch starts: a pull request's head, else what the person
@@ -263,6 +292,14 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   // from it, so it never moves), else the repo default.
   const testBase = intent === "test" && linkIssueKeyOnCreate ? ticketBranch(branches, remoteBranches, linkIssueKeyOnCreate) : null;
   const base = fromPr?.headRefName ?? pickedBase ?? testBase ?? branches[0] ?? null;
+  // A ticket to test with no branch here starts from the repo default, which
+  // isn't what a tester expects: the From row says so. The rail's last read of
+  // the open pull requests knows one whose branch was never fetched; nothing
+  // is asked of the network for it.
+  const testsDefault = intent === "test" && !!linkIssueKeyOnCreate && branchesRead === "read" && !testBase && !fromPr && !pickedBase && base !== null;
+  const openPrs = testsDefault ? useWorkspaceStore.getState().openPrsByProject[projectId] ?? [] : [];
+  const unfetched = testsDefault && linkIssueKeyOnCreate ? ticketBranch(openPrs.map((p) => p.branch), [], linkIssueKeyOnCreate) : null;
+  const unfetchedPr = openPrs.find((p) => p.branch === unfetched)?.pr ?? null;
 
   // Step 1's keyboard: 1–6 choose and go on, the arrows move the choice (and
   // the focus, when it is on a card: the cards are one radiogroup with one
@@ -325,13 +362,23 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
     setStep(2);
   }
 
+  const fromNote =
+    branchesRead === "failed"
+      ? `Couldn't read this repo's branches. If ${branch} exists, the mission reuses it.`
+      : !testsDefault || branchCollides
+        ? null
+        : unfetchedPr
+          ? `${linkIssueKeyOnCreate}'s branch isn't fetched, so it starts from ${base}. Pick PR #${unfetchedPr.number} to start from it.`
+          : `No branch for ${linkIssueKeyOnCreate} here, so it starts from ${base}.`;
+
   // One create at a time: `creating` is state, so a second Return or click
   // that lands before the re-render would still read it false. The ref is set
   // the moment a create starts.
   const creatingRef = useRef(false);
   async function handleCreate() {
-    if (!taskValid || creatingRef.current) return;
-    heldRef.current = false;
+    if (!taskValid || creatingRef.current || performance.now() < readUntilRef.current) return;
+    heldRef.current = null;
+    setHeldForScript(false);
     // One click begins it, so it can come before the branches are read: the
     // mission would start from the wrong one. It begins once they are.
     if (!ready) {
@@ -451,20 +498,30 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
   const createRef = useRef(handleCreate);
   createRef.current = handleCreate;
   useEffect(() => {
-    if (!waiting || !ready) return;
+    if (!waiting) return;
+    if (heldRef.current) {
+      setWaiting(false);
+      setHeldForScript(heldRef.current === "script");
+      return;
+    }
+    if (!ready) return;
     setWaiting(false);
-    if (!heldRef.current) void createRef.current();
-  }, [waiting, ready]);
+    void createRef.current();
+  }, [waiting, ready, conductorScript, prError]);
 
   // Return begins the mission from the Task and Branch fields, or with no
   // control focused; ⌘↵ from anywhere on the step, the setup script included.
   // A key held down (from the step before, or the menu that opened the sheet)
   // never begins it, nor does the Return that ends an input method's word.
+  // Pressed twice, the second Return may land in the script that Begin was
+  // held for: it is no new line there.
   useEffect(() => {
     if (step !== 2) return;
     function onKey(e: KeyboardEvent) {
       if (e.key !== "Enter" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      if (!e.metaKey && !e.ctrlKey && (e.altKey || e.shiftKey || !returnBegins(e.target))) return;
+      const begins = e.metaKey || e.ctrlKey || (!e.altKey && !e.shiftKey && returnBegins(e.target));
+      const intoTheScript = e.target instanceof HTMLTextAreaElement && performance.now() < readUntilRef.current;
+      if (!begins && !intoTheScript) return;
       e.preventDefault();
       if (e.repeat || creatingRef.current) return;
       void createRef.current();
@@ -527,9 +584,9 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
               name={step === 1 ? "Purpose" : `Purpose: ${INTENT_META[intent].title}`}
               current={step === 1}
               tour={step === 2 ? tourId("mission-purpose") : undefined}
-              onClick={() => setStep(1)}
+              onClick={() => goTo(1)}
             />
-            <StepIndex n={2} label="Task & branch" name="Task & branch" current={step === 2} onClick={() => setStep(2)} />
+            <StepIndex n={2} label="Task & branch" name="Task & branch" current={step === 2} onClick={() => goTo(2)} />
           </nav>
           <span className="flex-1" />
           <IconAction icon={X} label="Close · Esc" onClick={cancel} disabledReason={creating ? "Beginning the mission…" : null} />
@@ -564,7 +621,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
               <>
                 <Headline
                   title="Name the task"
-                  sub={`${branchCollides ? "" : "It gets its own branch and folder. "}The rest is filled in.`}
+                  sub={`${branchCollides || branchesRead === "failed" ? "" : "It gets its own branch and folder. "}The rest is filled in.`}
                 />
                 <input
                   autoFocus
@@ -574,7 +631,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                   data-return-begins
                   aria-label="Task"
                   value={task}
-                  onChange={(e) => setTask(e.target.value)}
+                  onChange={(e) => edit(setTask)(e.target.value)}
                   placeholder="What should this mission accomplish?"
                   className={FIELD}
                 />
@@ -600,7 +657,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                       <input
                         data-return-begins
                         value={branchField}
-                        onChange={(e) => setBranchOverride(e.target.value)}
+                        onChange={(e) => edit(setBranchOverride)(e.target.value)}
                         onBlur={() => {
                           if (branchOverride === null) return;
                           // An explicit branch is used verbatim (just trimmed) — mixed
@@ -624,10 +681,12 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                   <Row
                     label="From"
                     below={
-                      prError && (
+                      prError ? (
                         <p role="alert" className={`octo-rise-in ${ROW_NOTE} text-octo-rouge`}>
                           Could not fetch the pull request branch: {prError}
                         </p>
+                      ) : (
+                        fromNote && <p className={`octo-rise-in ${ROW_NOTE} text-octo-mute`}>{fromNote}</p>
                       )
                     }
                   >
@@ -636,10 +695,13 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                       branches={branches}
                       remoteBranches={remoteBranches}
                       value={base}
-                      onSelect={(b) => {
+                      onSelect={edit((b: string) => {
+                        prFetchRef.current++;
+                        setFetchingPr(null);
+                        setPrError(null);
                         setPickedBase(b);
                         setFromPr(null);
-                      }}
+                      })}
                     />
                     {fromPr ? (
                       <span className="octo-rise-in inline-flex items-center gap-1 rounded-control bg-octo-panel-2 py-[2px] pl-[7px] pr-0.5 font-mono text-[11px] text-octo-sage">
@@ -648,7 +710,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                           type="button"
                           title="Clear pull request base"
                           aria-label="Clear pull request base"
-                          onClick={() => setFromPr(null)}
+                          onClick={edit(() => setFromPr(null))}
                           className={`inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-octo-mute transition-colors duration-[var(--dur-quick)] hover:text-octo-ivory ${FOCUS_RING}`}
                         >
                           <X size={11} aria-hidden />
@@ -671,22 +733,27 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
                       value={execIsolation}
                       options={EXEC_OPTIONS}
                       title="Runs in: where the agent's commands run"
-                      onChoose={setExecIsolation}
+                      onChoose={edit(setExecIsolation)}
                     />
                   </Row>
                   <SetupRow
                     open={setupOpen}
                     onToggle={() => setSetupOpen((v) => !v)}
                     script={setupScript}
-                    onScript={(v) => {
+                    onScript={edit((v: string) => {
                       setupEditedRef.current = true;
+                      readUntilRef.current = 0;
                       setSetupScript(v);
-                    }}
+                    })}
                     onEditing={setInScript}
                     fromConductor={conductorScript !== null && setupScript === conductorScript}
+                    takeFocus={heldForScript}
+                    onShown={() => {
+                      if (readUntilRef.current === Infinity) readUntilRef.current = performance.now() + READ_MOMENT_MS;
+                    }}
                     reusedBranch={branchCollides}
                     share={shareList}
-                    onShare={setShareList}
+                    onShare={edit(setShareList)}
                     sandboxed={execIsolation === "sandbox"}
                   />
                 </div>
@@ -715,7 +782,7 @@ export function MissionCreator({ projectId, projectPath, onCreated, onCancel, in
             </span>
           ) : (
             <>
-              <Button variant="quiet" icon={ChevronLeft} onClick={() => setStep(1)}>
+              <Button variant="quiet" icon={ChevronLeft} onClick={() => goTo(1)}>
                 Back
               </Button>
               <span className="flex-1" />
@@ -777,6 +844,8 @@ function SetupRow({
   onScript,
   onEditing,
   fromConductor,
+  takeFocus,
+  onShown,
   reusedBranch,
   share,
   onShare,
@@ -790,6 +859,10 @@ function SetupRow({
   onEditing: (editing: boolean) => void;
   /** The field holds exactly what the repo's Conductor file declares. */
   fromConductor: boolean;
+  /** Begin was held for that script: the focus goes to it. */
+  takeFocus: boolean;
+  /** That script is on screen. */
+  onShown: () => void;
   reusedBranch: boolean;
   share: ShareRow[];
   onShare: (update: (rows: ShareRow[]) => ShareRow[]) => void;
@@ -810,7 +883,31 @@ function SetupRow({
         script,
         shared.filter((r) => r.kind === "link").map((r) => r.name),
       );
-  const reveal = () => regionRef.current?.scrollIntoView?.({ block: "nearest" });
+  // Opened by the person, the whole of it comes into view; by the repo's
+  // script, that script does, and the task stays as near as it can.
+  const reveal = () =>
+    (fromConductor ? fieldRef : regionRef).current?.scrollIntoView?.({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  // The line that says so goes in a beat after its region when both come with
+  // the step: a region that arrives with its words in it isn't read out.
+  const [bringsScript, setBringsScript] = useState(false);
+  const cameWithStep = useRef(fromConductor);
+  useEffect(() => {
+    if (!fromConductor) {
+      cameWithStep.current = false;
+      setBringsScript(false);
+      return;
+    }
+    onShown();
+    const id = setTimeout(() => {
+      setBringsScript(true);
+      // Else the row is gliding open, and comes into view as it ends.
+      if (open && (cameWithStep.current || prefersReducedMotion())) requestAnimationFrame(reveal);
+    }, cameWithStep.current ? 150 : 0);
+    return () => clearTimeout(id);
+  }, [fromConductor]);
+  useEffect(() => {
+    if (takeFocus) fieldRef.current?.focus({ preventScroll: true });
+  }, [takeFocus]);
   const says = summary ? `${summary.first}${summary.more ? ` +${summary.more} ${summary.more === 1 ? "line" : "lines"}` : ""}` : "None";
   const shares = sharedNames.length ? `shares ${sharedNames.join(", ")}` : "";
 
@@ -818,80 +915,87 @@ function SetupRow({
     <Row
       label="Setup"
       below={
-        // What a tour points at is on screen: the fields are named only while
-        // the row is open.
-        <Reveal id={id} open={open} onGlideEnd={() => open && reveal()}>
-          <div ref={regionRef} className="pb-1 pl-[73px]">
-            {/* Over the field, so where the script came from, and how long
-                it is, is read however much of it fits. */}
-            {fromConductor && (
-              <p data-tour={open ? tourId("mission-setup-conductor") : undefined} className="octo-rise-in m-0 mb-1.5 text-[12px] leading-[1.5] text-octo-mute">
-                {conductorSourceLine(script)}
-              </p>
+        <>
+          <p role="status" className="m-0 pl-[73px] text-[12px] leading-[1.5] text-octo-sage">
+            {bringsScript && (
+              <span className="octo-rise-in block pb-1.5">This repo brings its own setup script. Read it, then begin.</span>
             )}
-            <textarea
-              ref={fieldRef}
-              aria-label="Setup script"
-              value={script}
-              onChange={(e) => onScript(e.target.value)}
-              onFocus={() => onEditing(true)}
-              onBlur={() => onEditing(false)}
-              placeholder="npm install"
-              spellCheck={false}
-              rows={Math.min(SETUP_FIELD_ROWS, Math.max(3, script.split("\n").length))}
-              className="block w-full resize-y rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-2 font-mono text-[12px] leading-[1.6] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass"
-            />
-            <p className={SETUP_NOTE}>
-              {reusedBranch
-                ? "Runs only if this makes a new worktree, never in a workspace it reuses."
-                : "Runs once in the new worktree. Saved for this project and its Routines."}
-            </p>
-
-            {share.length > 0 && (
-              <div data-tour={open ? tourId("mission-share") : undefined} className="mt-4">
-                <p className="octo-label m-0 mb-1">Share with new missions</p>
-                <ul className="m-0 list-none divide-y divide-octo-hairline-soft p-0">
-                  {share.map((row) => {
-                    const verb = row.kind === "link" ? "Link" : "Copy";
-                    return (
-                      <li key={`${row.kind}:${row.name}`} className="flex items-center gap-3 py-2 pr-1">
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate font-mono text-[12px] text-octo-ivory">{row.name}</span>
-                          <span className="block text-[12px] leading-[1.45] text-octo-sage">
-                            {row.kind === "link"
-                              ? "The main checkout's own folder: an install here changes it everywhere."
-                              : "Copied in, where the mission's agents can read it."}
-                          </span>
-                        </span>
-                        <Switch
-                          checked={row.checked}
-                          ariaLabel={`${verb} ${row.name} into new missions`}
-                          title={`${verb} ${row.name} into new missions`}
-                          onChange={(on) =>
-                            onShare((cur) => cur.map((r) => (r.kind === row.kind && r.name === row.name ? { ...r, checked: on } : r)))
-                          }
-                        />
-                      </li>
-                    );
-                  })}
-                </ul>
-                <p className={SETUP_NOTE}>
-                  Links are kept out of commits in .git/info/exclude. Routines and MCP don&apos;t share.
+          </p>
+          {/* What a tour points at is on screen: the fields are named only
+              while the row is open. */}
+          <Reveal id={id} open={open} onGlideEnd={() => open && reveal()}>
+            <div ref={regionRef} className="pb-1 pl-[73px]">
+              {/* Over the field, so where the script came from, and how long
+                  it is, is read however much of it fits. */}
+              {fromConductor && (
+                <p data-tour={open ? tourId("mission-setup-conductor") : undefined} className="octo-rise-in m-0 mb-1.5 text-[12px] leading-[1.5] text-octo-mute">
+                  {conductorSourceLine(script)}
                 </p>
-                {installWarning && (
-                  <p data-tour={open ? tourId("mission-share-install") : undefined} className={`octo-rise-in ${SETUP_WARNING}`}>
-                    {installWarning}
+              )}
+              <textarea
+                ref={fieldRef}
+                aria-label="Setup script"
+                value={script}
+                onChange={(e) => onScript(e.target.value)}
+                onFocus={() => onEditing(true)}
+                onBlur={() => onEditing(false)}
+                placeholder="npm install"
+                spellCheck={false}
+                rows={Math.min(SETUP_FIELD_ROWS, Math.max(3, script.split("\n").length))}
+                className="block w-full scroll-mb-3 resize-y rounded-control border border-octo-border-strong bg-octo-onyx px-2.5 py-2 font-mono text-[12px] leading-[1.6] text-octo-ivory outline-none transition-colors duration-[var(--dur-quick)] placeholder:font-sans placeholder:text-octo-mute focus:border-octo-brass"
+              />
+              <p className={SETUP_NOTE}>
+                {reusedBranch
+                  ? "Runs only if this makes a new worktree, never in a workspace it reuses."
+                  : "Runs once in the new worktree. Saved for this project and its Routines."}
+              </p>
+
+              {share.length > 0 && (
+                <div data-tour={open ? tourId("mission-share") : undefined} className="mt-4">
+                  <p className="octo-label m-0 mb-1">Share with new missions</p>
+                  <ul className="m-0 list-none divide-y divide-octo-hairline-soft p-0">
+                    {share.map((row) => {
+                      const verb = row.kind === "link" ? "Link" : "Copy";
+                      return (
+                        <li key={`${row.kind}:${row.name}`} className="flex items-center gap-3 py-2 pr-1">
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate font-mono text-[12px] text-octo-ivory">{row.name}</span>
+                            <span className="block text-[12px] leading-[1.45] text-octo-sage">
+                              {row.kind === "link"
+                                ? "The main checkout's own folder: an install here changes it everywhere."
+                                : "Copied in, where the mission's agents can read it."}
+                            </span>
+                          </span>
+                          <Switch
+                            checked={row.checked}
+                            ariaLabel={`${verb} ${row.name} into new missions`}
+                            title={`${verb} ${row.name} into new missions`}
+                            onChange={(on) =>
+                              onShare((cur) => cur.map((r) => (r.kind === row.kind && r.name === row.name ? { ...r, checked: on } : r)))
+                            }
+                          />
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <p className={SETUP_NOTE}>
+                    Links are kept out of commits in .git/info/exclude. Routines and MCP don&apos;t share.
                   </p>
-                )}
-                {sandboxed && shared.length > 0 && (
-                  <p data-tour={open ? tourId("mission-share-sandbox") : undefined} className={`octo-rise-in ${SETUP_WARNING}`}>
-                    A sandboxed mission gets neither the links nor the env files.
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        </Reveal>
+                  {installWarning && (
+                    <p data-tour={open ? tourId("mission-share-install") : undefined} className={`octo-rise-in ${SETUP_WARNING}`}>
+                      {installWarning}
+                    </p>
+                  )}
+                  {sandboxed && shared.length > 0 && (
+                    <p data-tour={open ? tourId("mission-share-sandbox") : undefined} className={`octo-rise-in ${SETUP_WARNING}`}>
+                      A sandboxed mission gets neither the links nor the env files.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </Reveal>
+        </>
       }
     >
       <button

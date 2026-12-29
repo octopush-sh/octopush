@@ -104,7 +104,7 @@ What could go wrong: a site that should read the run reads the workspace and loo
 - **The step is skipped only when the purpose is known**, which is **Test this ticket**. "As today" was wrong: it was never skipped. **Create workspace** on a ticket still asks.
 - **Build and Fix lose "Ephemeral" too**, and the wizard stores `worktree`, or `pr`, for every purpose. Nothing marks a mission done, so nothing archived an ephemeral worktree: the commands that would (`archive_mission`, and `update_mission` with a status) are never called by the app.
 - **The first step has no Continue**: a card is its own way on.
-- **Begin waits for what the sheet shows.** With one click between the menu and the mission, it could start from the default branch before the ticket's was read, or run a repo's own setup script unseen.
+- **Begin waits for what the sheet shows.** With one click between the menu and the mission, it could start from the default branch before the ticket's was read, or run a repo's own setup script unseen. Going back or changing anything takes a waiting Begin back, and a repo's script is said, shown and focused, with a second in which Begin does nothing.
 
 **Slice 4 (not built; touches unattended runs).** A Routine carries its own posture, stamped on `runs.posture`; set once from its fixed workspace's mission when the column is added. After this nothing reads the intent for permission.
 

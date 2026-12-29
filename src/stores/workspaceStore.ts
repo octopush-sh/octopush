@@ -7,7 +7,7 @@ import { useCollisionStore } from "./collisionStore";
 import { pushToast } from "../components/Toasts";
 import { beginMembershipLoad } from "../lib/membershipGuard";
 import { shareToasts } from "../lib/shareWithMissions";
-import type { Workspace, WorkspaceGitSummary, Pr } from "../lib/types";
+import type { BranchPr, Workspace, WorkspaceGitSummary, Pr } from "../lib/types";
 
 // `load` and `loadAllWorkspaces` run under the membership guard
 // (`lib/membershipGuard.ts`): a group move the read could have missed is laid
@@ -38,6 +38,9 @@ interface WorkspaceState {
   gitSummaryByWs: Record<string, WorkspaceGitSummary>;
   /** Open PR per workspace id (null = none), for the rail indicator. */
   prByWs: Record<string, Pr | null>;
+  /** The open pull requests of each project as the last read left them, the
+   *  ones with no mission here included. A hint, never asked for. */
+  openPrsByProject: Record<string, BranchPr[]>;
   /** The merged PR of each mission that is merged and clean
    *  (`merged_workspaces`); absent = not merged, or not clean. */
   mergedPrByWs: Record<string, Pr>;
@@ -160,6 +163,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   workspacesByProjectId: {},
   gitSummaryByWs: {},
   prByWs: {},
+  openPrsByProject: {},
   mergedPrByWs: {},
   localFilesByWs: {},
   archivingIds: {},
@@ -486,6 +490,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     prFetchInFlight.add(projectId);
     try {
       const branchPrs = await ipc.openPrsForProject(projectPath);
+      set((s) => ({ openPrsByProject: { ...s.openPrsByProject, [projectId]: branchPrs } }));
       const byBranch = new Map(branchPrs.map((bp) => [bp.branch, bp.pr]));
       let leftOpen = false;
       set((s) => {
