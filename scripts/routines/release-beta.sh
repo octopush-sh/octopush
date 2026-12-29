@@ -6,8 +6,13 @@
 #
 #   check   exit 0 when origin/main has commits since the latest v* tag that are
 #           not only a release bump, CI is green on main's head, and no
-#           `release` workflow run is in progress; else 1; errors: 2
-#   run     cut the next patch version: temp worktree of origin/main → branch
+#           `release` workflow run is in progress; else 1; errors: 2; 3 when it
+#           waited for that CI (Actions only) and no result came: there is
+#           something to release, and nobody can say yet whether it is green.
+#           Its reason is on stdout. A check that hangs is cut soon after the
+#           wait's limit, and is an error (2), like one that ends with no reason
+#   run     check again, and leave (exit 0) if there is nothing to cut any more;
+#           else cut the next patch version: temp worktree of origin/main → branch
 #           release/v<next> → collect changesets → (record clips) → bump →
 #           commit → PR (label `release`) → wait for CI → merge → tag v<next>.
 #           The tag only ever lands on a tree CI tested (#1063): the PR merges
@@ -72,6 +77,8 @@ CARRY_MAX=5
 # Only in Actions: as a Mac Routine fire condition the check must stay quick.
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then main_wait_default=$(( CI_TIMEOUT < 1800 ? CI_TIMEOUT : 1800 )); else main_wait_default=0; fi
 MAIN_CI_WAIT="${OCTOPUSH_RELEASE_MAIN_CI_WAIT:-$main_wait_default}"
+# Seconds after that wait's limit at which the whole check is cut (bounded_check).
+CHECK_GRACE="${OCTOPUSH_RELEASE_CHECK_GRACE:-120}"
 # In GitHub Actions (nightly-release.yml) pushes made with GITHUB_TOKEN start no
 # workflows: OCTOPUSH_DISPATCH=1 dispatches CI on the release branch and the
 # release build on the new tag explicitly.
@@ -105,6 +112,8 @@ real_changes() {
   g log --format=%s "$1..origin/main" | grep -vE '^chore: release v[0-9]|^Merge pull request #[0-9]+ from [^ ]+/release/v[0-9]' || true
 }
 
+count() { echo "$1" | wc -l | tr -d ' '; }   # lines of a non-empty text
+
 # on | off | incomplete (a queue that doesn't require CI's checks): merge-queue.mjs
 # decides, the one place that knows which checks those are. Non-zero when unreadable.
 queue_mode() {
@@ -129,31 +138,41 @@ release_in_progress() {
     --jq '[.workflow_runs[] | select(.status != "completed")] | length'
 }
 
-# Main's CI for `sha` once it settles: waits while it runs, or can't be read
-# (up to MAIN_CI_WAIT in all, re-runs included), and re-runs a run that only
-# lost its macOS runner. Prints success | failure | pending | none | starved (no
-# more re-runs); returns non-zero only when GitHub still can't be read at the end.
+# CI on main's head once it settles: waits while it runs, or can't be read (up
+# to MAIN_CI_WAIT in all, re-runs and new heads included), and re-runs a run that
+# only lost its macOS runner. It reads main again before each look: a merge
+# during the wait cancels the older commit's run (ci.yml), so that one's result
+# never comes and the new head's is the one to wait for (#2128). Prints
+# "<state> <sha>", the state success | failure | pending | none (no run, or a
+# cancelled one) | starved (no more re-runs); returns non-zero only when GitHub
+# still can't be read at the end.
 main_ci_settled() {
-  local sha="$1" verdict ci id attempt rc retries=0 start=$SECONDS
+  local sha="" head verdict ci id attempt rc retries=0 start=$SECONDS
   while :; do
+    head="$(g rev-parse origin/main)"
+    if [[ "$head" != "$sha" ]]; then
+      [[ -z "$sha" ]] || echo "main moved to $head during the wait — waiting for its CI instead" >&2
+      sha="$head"; retries=0
+    fi
     verdict="$(ci_verdict_for "$REPO" "$sha")" || verdict=unreadable
     read -r ci id attempt <<< "$verdict"
     case "$ci" in
-      success|failure) echo "$ci"; return 0 ;;
+      success|failure) echo "$ci $sha"; return 0 ;;
       starved)
-        if [[ "$retries" -ge "$CI_STARVED_RETRIES" ]]; then echo starved; return 0; fi
+        if [[ "$retries" -ge "$CI_STARVED_RETRIES" ]]; then echo "starved $sha"; return 0; fi
         echo "main's CI run $id only lost its runner — re-running it ($((retries + 1)))" >&2
         rerun_starved_run "$REPO" "$id" "$attempt" && rc=0 || rc=$?
         case "$rc" in
           0) retries=$((retries + 1)); ci=pending ;;
-          1) echo starved; return 0 ;;
+          1) echo "starved $sha"; return 0 ;;
         esac ;;
     esac
     if (( SECONDS - start >= MAIN_CI_WAIT )); then
       [[ "$ci" != unreadable ]] || return 1
-      echo "$ci"; return 0
+      echo "$ci $sha"; return 0
     fi
     sleep "$CI_POLL"
+    g fetch --quiet --tags --force origin main || echo "git fetch origin failed — looking at the same commit again" >&2
   done
 }
 
@@ -168,9 +187,10 @@ pending_version() {
   if [[ "$mv" == "$(next_after "$prev")" ]] && ! abandoned "$mv"; then echo "$mv"; fi
 }
 
-# Prints a one-line reason; returns 0 (fire) / 1 (nothing to do). Errors exit 2.
+# Prints a one-line reason; returns 0 (fire) / 1 (nothing to do) / 3 (it waited
+# for main's CI and no result came). Errors exit 2.
 should_release() {
-  local prev changes sha ci busy
+  local prev changes settled sha ci busy
   prev="$(latest_tag)"
   [[ -n "$prev" ]] || die "no v* tag found — cut the first release by hand"
   changes="$(real_changes "$prev")"
@@ -185,13 +205,37 @@ should_release() {
     echo "v$pending is merged on main but not tagged — verifying it"
     return 0
   fi
-  sha="$(g rev-parse origin/main)"
-  ci="$(main_ci_settled "$sha")" || die "could not read CI status for main ($sha)"
+  settled="$(main_ci_settled)" || die "could not read CI status for main ($(g rev-parse origin/main))"
+  read -r ci sha <<< "$settled"
+  # Main may have moved during the wait, and a release made by hand may have landed.
+  prev="$(latest_tag)"
+  changes="$(real_changes "$prev")"
+  if [[ -z "$changes" ]]; then echo "nothing to release since $prev, which landed during the wait"; return 1; fi
+  if [[ "$ci" != success && "$ci" != failure ]] && (( MAIN_CI_WAIT > 0 )); then
+    echo "CI on main ($sha) is $ci, and the wait for it is over (at most $((MAIN_CI_WAIT / 60)) min): gave up with $(count "$changes") change(s) since $prev unreleased"
+    return 3
+  fi
   if [[ "$ci" != "success" ]]; then echo "CI on main ($sha) is $ci — waiting"; return 1; fi
   busy="$(release_in_progress)" || die "could not list release workflow runs"
   if [[ "$busy" != "0" ]]; then echo "a release workflow run is in progress"; return 1; fi
-  echo "$(echo "$changes" | wc -l | tr -d ' ') change(s) on main since $prev, CI green"
+  echo "$(count "$changes") change(s) on main since $prev, CI green"
   return 0
+}
+
+# should_release on a fresh fetch, in a process of its own so that it can be cut:
+# a git or a gh that hangs would otherwise hold it past the wait's limit, which
+# is only looked at between two calls. Prints and returns what should_release
+# does; a check that was cut, or that ended without saying why, is an error (2).
+# It is cut only where it waits (Actions, whose Linux has GNU timeout).
+bounded_check() {
+  local reason rc limit=$((MAIN_CI_WAIT + CHECK_GRACE))
+  local cut=()
+  if (( MAIN_CI_WAIT > 0 )); then cut=(timeout --signal=KILL "$limit"); fi
+  reason="$(${cut[@]+"${cut[@]}"} bash "$ROOT/scripts/routines/release-beta.sh" look)" && rc=0 || rc=$?
+  if [[ "$rc" == 124 || "$rc" == 137 ]]; then reason="git or GitHub didn't answer, and the check was cut after $((limit / 60)) min"; rc=2; fi
+  if [[ -z "$reason" ]]; then echo "release-beta: the check ended (exit $rc) without a reason" >&2; return 2; fi
+  echo "$reason"
+  return "$rc"
 }
 
 # ── run ────────────────────────────────────────────────────────────
@@ -296,11 +340,16 @@ print_notes() {
 
 do_run() {
   trap cleanup EXIT
-  fetch
   local reason rc prev next main_version merge head tested
-  reason="$(should_release)" && rc=0 || rc=$?
+  reason="$(bounded_check)" && rc=0 || rc=$?
   echo "$reason"
-  [[ "$rc" == 0 ]] || exit "$rc"   # 1 = nothing to do, 2 = the check itself failed
+  if [[ "$rc" != 0 ]]; then
+    # `check` said yes a moment ago, so something changed since: the summary says what.
+    [[ -z "${GITHUB_STEP_SUMMARY:-}" ]] || echo "**No beta after all**: ${reason:-the check failed, see the log}" >> "$GITHUB_STEP_SUMMARY"
+    # 1 = nothing to cut any more, which is no failure; 2 = the check itself failed, 3 = no result from main's CI.
+    [[ "$rc" != 1 ]] || exit 0
+    exit "$rc"
+  fi
   prev="$(latest_tag)"; prev="${prev#v}"
   next="$(next_after "$prev")"
   main_version="$(main_pkg_version)"
@@ -623,10 +672,8 @@ install_deps() {
 }
 
 case "${1:-}" in
-  check)
-    fetch
-    should_release
-    ;;
+  check) bounded_check ;;
+  look) fetch; should_release ;;   # bounded_check's own
   run) do_run ;;
   land) trap cleanup EXIT; do_land "${2:-}" "${3:-}" "${4:-}" ;;
   *) echo "usage: $0 check|run|land <pr> <head-sha> <version>" >&2; exit 64 ;;
