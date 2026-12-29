@@ -42,7 +42,6 @@ import { ChangesPanel } from "./ChangesPanel";
 import { usePrStore } from "../stores/prStore";
 import { _resetHelperModelsForTests } from "../lib/helperModels";
 import { useMissionsStore } from "../stores/missionsStore";
-import { PUBLISH_OFF } from "../lib/missionIntent";
 import type { Mission } from "../lib/types";
 
 const STATUS = {
@@ -516,32 +515,26 @@ describe("ChangesPanel — Open a pull request", () => {
     expect(usePrStore.getState().byWorkspace["ws-1"]).toBeNull();
   });
 
-  it("in a mission that ships nothing, push and the PR offer are off with their title (#1592)", async () => {
+  it("push and the PR offer work in every mission, whatever it is for (#2155)", async () => {
     ipcMock.getGitStatus.mockResolvedValue({ ...FEATURE, ahead: 1 });
+    ipcMock.pushBranch.mockResolvedValue("done");
     ipcMock.githubShipReadiness.mockResolvedValue({ githubRemote: true, ghAuthenticated: true });
-    usePrStore.getState().setPr("ws-1", null);
-    useMissionsStore.setState({ missionByWorkspaceId: { "ws-1": { intent: "test", gitIsolation: "ephemeral" } as Mission } });
-    const { unmount } = render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
-    const push = await screen.findByRole("button", { name: "Push 1 commit" });
-    expect(push).toHaveAttribute("aria-disabled", "true");
-    expect(push).toHaveAttribute("title", PUBLISH_OFF);
-    expect(push).toHaveAttribute("data-tour", "review-push-ships-nothing");
-    await userEvent.click(push);
-    expect(ipcMock.pushBranch).not.toHaveBeenCalled();
-    const offer = await screen.findByRole("button", { name: "Open a pull request" });
-    expect(offer).toHaveAttribute("aria-disabled", "true");
-    expect(offer).toHaveAttribute("title", PUBLISH_OFF);
-    await userEvent.click(offer);
-    expect(usePrStore.getState().composerFor).toBeNull();
-    unmount();
-
-    // A mission that delivers: the same controls work, with no such title.
-    useMissionsStore.setState({ missionByWorkspaceId: { "ws-1": { intent: "build", gitIsolation: "worktree" } as Mission } });
-    render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
-    const live = await screen.findByRole("button", { name: "Push 1 commit" });
-    expect(live).not.toHaveAttribute("aria-disabled");
-    expect(live).not.toHaveAttribute("title", PUBLISH_OFF);
-    expect(live).not.toHaveAttribute("data-tour");
+    for (const [intent, gitIsolation] of [["test", "ephemeral"], ["review", "readonly"], ["build", "worktree"]]) {
+      ipcMock.pushBranch.mockClear();
+      usePrStore.getState().setPr("ws-1", null);
+      useMissionsStore.setState({ missionByWorkspaceId: { "ws-1": { intent, gitIsolation } as Mission } });
+      const { unmount } = render(<ChangesPanel projectPath="/repo" workspaceId="ws-1" />);
+      const push = await screen.findByRole("button", { name: "Push 1 commit" });
+      expect(push, intent).not.toHaveAttribute("aria-disabled");
+      const offer = await screen.findByRole("button", { name: "Open a pull request" });
+      expect(offer, intent).not.toHaveAttribute("aria-disabled");
+      await userEvent.click(offer);
+      expect(usePrStore.getState().composerFor, intent).toBe("ws-1");
+      usePrStore.setState({ composerFor: null });
+      await userEvent.click(push);
+      expect(ipcMock.pushBranch, intent).toHaveBeenCalled();
+      unmount();
+    }
     useMissionsStore.setState({ missionByWorkspaceId: {} });
   });
   it("secret guard: a refused commit asks first, and the override commits this once", async () => {

@@ -124,12 +124,12 @@ describe("UnattendedReadiness", () => {
     expect(screen.getByRole("button", { name: "Runs in: this Mac" })).toBeInTheDocument(); // sandbox is not gated
   });
 
-  it("a read-only mission reads 'read-only' and offers no choice", () => {
+  it("a mission made as read-only offers the same choice as any other (#2155)", () => {
     setEntitled([]);
     useMissionsStore.setState({ missionByWorkspaceId: { w1: { ...mission("sandbox"), gitIsolation: "readonly" } } });
     render(<UnattendedReadiness workspaceId="w1" />);
-    expect(screen.getByRole("group", { name: "Runs in: read-only" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /^Runs in:/ })).toBeNull();
+    chooseRunsIn("this Mac");
+    expect(screen.getByRole("dialog", { name: "Turn off the sandbox" })).toBeInTheDocument();
   });
 
   it("a sandboxed mission can be turned OFF (the escape valve for a build that needs to write out)", async () => {

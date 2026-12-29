@@ -2136,19 +2136,17 @@ pub fn gate(command: &str, background: bool, posture: &Posture, mission_roots: O
     Ok(())
 }
 
-/// The mode, sandbox and ship-nothing posture a recipe runs under, as the
-/// dialog shows it.
+/// The mode and sandbox a recipe runs under, as the dialog shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostureView {
     pub mode: String,
     pub sandboxed: bool,
-    pub ships_nothing: bool,
 }
 
 impl PostureView {
     pub fn of(posture: &Posture) -> Self {
-        PostureView { mode: posture.mode.label().to_string(), sandboxed: posture.sandboxed, ships_nothing: posture.ships_nothing }
+        PostureView { mode: posture.mode.label().to_string(), sandboxed: posture.sandboxed }
     }
 }
 

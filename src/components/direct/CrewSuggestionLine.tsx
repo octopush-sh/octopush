@@ -2,10 +2,9 @@ import { useEffect, useState } from "react";
 import { ipc, type CrewReport, type CrewSuggestion, type PipelineWithStages } from "../../lib/ipc";
 import { stageName, suggestionConfirm, suggestionCta, suggestionDetail, suggestionDraft, suggestionHeadline, suggestionLine } from "../../lib/crewReport";
 import { MENU_HEADER, MENU_SEP } from "../../lib/menuStyles";
-import { usePipelineStore } from "../../stores/pipelineStore";
+import { saveCrewEdit } from "../../lib/crewEdit";
 import { useRolesStore } from "../../stores/rolesStore";
 import { MenuSurface } from "../MenuSurface";
-import { pushToast } from "../Toasts";
 
 interface Props {
   pipeline: PipelineWithStages;
@@ -19,7 +18,6 @@ interface Props {
  *  crew suggest, one sans line that opens the suggestions. Each edit is
  *  confirmed first and saved like any builder edit; nothing switches alone. */
 export function CrewSuggestionLine({ pipeline, onApplied, onOpenBuilder }: Props) {
-  const save = usePipelineStore((s) => s.save);
   const roles = useRolesStore((s) => s.roles);
   const [report, setReport] = useState<CrewReport | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -46,22 +44,13 @@ export function CrewSuggestionLine({ pipeline, onApplied, onOpenBuilder }: Props
   const close = () => { setMenu(null); setConfirming(null); };
 
   const apply = async (s: CrewSuggestion) => {
-    const draft = suggestionDraft(pipeline, s);
-    if (!draft) return;
+    if (!suggestionDraft(pipeline, s)) return;
     setSaving(true);
-    try {
-      const saved = await save(draft);
-      close();
-      onApplied(saved, s.position);
-    } catch (e) {
-      pushToast({
-        level: "error",
-        title: "Couldn't change this crew",
-        body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
-      });
-    } finally {
-      setSaving(false);
-    }
+    const saved = await saveCrewEdit(pipeline, (crew) => suggestionDraft(crew, s), { title: "Couldn't change this crew", again: "apply it again" });
+    setSaving(false);
+    if (saved === null) return;
+    close();
+    onApplied(saved, s.position);
   };
 
   const [name, sender] = names(suggestions[0]);

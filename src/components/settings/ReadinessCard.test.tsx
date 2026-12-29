@@ -482,6 +482,20 @@ describe("ReadinessCard", () => {
     expect(screen.getByTestId("readiness-row-git")).not.toHaveAttribute("data-tour");
   });
 
+  it("anchors the Claude Code settings row and warns that crew stages skip a broken file (#1937)", async () => {
+    const fix =
+      "~/.claude/settings.json isn't valid JSON (line 4): crew stages skip the whole file, so its permission rules, hooks and sandbox settings don't apply. Run claude doctor to see what it dropped.";
+    readinessCheck.mockResolvedValue([
+      row({ id: "claude-settings", label: "Claude Code settings", status: "warn", value: "Not valid JSON · line 4", fix, command: "claude doctor" }),
+    ]);
+    render(<ReadinessCard />);
+    const r = await screen.findByTestId("readiness-row-claude-settings");
+    expect(r).toHaveAttribute("data-tour", "settings-readiness-claude-settings");
+    expect(r).toHaveAttribute("data-status", "warn");
+    expect(within(r).getByText(fix)).toBeInTheDocument();
+    expect(within(r).getByText("claude doctor")).toBeInTheDocument();
+  });
+
   it("shows an ok disk row with no link", async () => {
     readinessCheck.mockResolvedValue([row({ id: "disk", label: "Disk space", value: "84 GB free" })]);
     render(<ReadinessCard onShowCaches={vi.fn()} />);

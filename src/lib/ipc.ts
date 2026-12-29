@@ -49,6 +49,9 @@ export interface BackgroundProcess {
   stopped: boolean;
   /** Octopush lost track of it (after a restart), so nothing signals it. */
   lost: boolean;
+  /** A promoted command with no job of its own, its shell still there after
+   *  a restart: whether it still runs can't be told, so nothing signals it. */
+  unknown?: boolean;
   /** The conversation that started it, and its workspace. */
   threadId: string;
   workspaceId: string;
@@ -602,6 +605,9 @@ export interface RunDetail {
   /** `first_build` while the First build runs on its own; null once its
    *  posture ended (or for any other run). */
   posture?: string | null;
+  /** A Routine dispatched the run, so its mission's `readonly` git axis
+   *  confined it (#2155). Absent from older builds. */
+  byRoutine?: boolean;
   /** Decisions the First build made on its own, each counted once. */
   autoDecisions?: number;
   /** What the first-build boundary refused, each counted once. */
@@ -1487,7 +1493,7 @@ export const ipc = {
    *  `since` on. The next `productionMetrics` says what came of it. */
   readMerges: (projectId: string, since: string) => invoke<void>("read_merges", { projectId, since }),
 
-  // ─── Ship-nothing findings (#1238) ──────────────────────────────
+  // ─── A mission's findings (#1238) ───────────────────────────────
   /** A mission's newest findings report and how many came before it; `null`
    *  until its director files one. Reports outlive the workspace. */
   getMissionFindings: (missionId: string) =>
@@ -1750,9 +1756,8 @@ export const ipc = {
     invoke<string[]>("set_thread_mcp_server", { threadId, server, off }),
   /** A Talk conversation's permission mode, as stored and as its turns run
    *  it: `plan` (Plan only), `ask` (Ask first) or `edit` (Edit freely, the
-   *  default). `effective` is `plan` while the workspace's mission is
-   *  read-only, and `forced` says so (whatever is stored, Plan only too).
-   *  Talk reads it at each round boundary. */
+   *  default). No mission changes it (#2155), so `effective` is what is
+   *  stored and `forced` is false. Talk reads it at each round boundary. */
   getThreadPermissionMode: (threadId: string) =>
     invoke<{ stored: PermissionMode; effective: PermissionMode; forced: boolean }>("get_thread_permission_mode", { threadId }),
   /** Set a conversation's permission mode; resolves to the mode stored. A
@@ -1830,7 +1835,7 @@ export const ipc = {
   /** Run a recipe the user confirmed: a static site on the read-only
    *  preview server, a dev server in the background in `threadId` (#1160),
    *  a CLI or tests on the normal command path, each behind the
-   *  conversation's mode and the mission's sandbox and ship-nothing rules. */
+   *  conversation's mode and the mission's sandbox. */
   startRunRecipe: (workspaceId: string, threadId: string | null, recipe: RunRecipe) =>
     invoke<RecipeOutcome>("start_run_recipe", { workspaceId, threadId, recipe }),
   /** Stop the workspace's CLI or test recipe run. */
@@ -2780,17 +2785,35 @@ export const ipc = {
    *  falls back to the terminal bell (#1778); null otherwise. Read-only. */
   claudeUserHooksOffNote: () =>
     invoke<string | null>("claude_user_hooks_off_note"),
+  /** Direct launcher, on a crew with a Claude Code CLI stage: the line saying
+   *  the user's own Claude Code settings.json isn't valid JSON (by line only,
+   *  never quoted), so crew stages skip it, or can't be read (#1937); null
+   *  when Octopush knows of nothing wrong. Read-only. */
+  claudeUserSettingsNote: () =>
+    invoke<string | null>("claude_user_settings_note"),
   /** The launcher's untrusted-Codex-project line for `workspacePath`, or null. Reads Codex's config only. */
   codexTrustNote: (workspacePath: string) =>
     invoke<CodexTrustNote | null>("codex_trust_note", { workspacePath }),
+<<<<<<< HEAD
   /** The launcher's amber line naming the service tier Codex's config layers set (a trusted
    *  `workspacePath`'s `.codex/config.toml` included) and its file, which leaves Codex stages
    *  unpriced (#1938); null on the standard tier. Reads Codex's config only. */
   codexServiceTierNote: (workspacePath: string | null) =>
     invoke<string | null>("codex_service_tier_note", { workspacePath }),
+||||||| 8ef23cbd
+=======
+  /** The MCP servers a read-only Claude Code stage in this workspace goes without (the repo's `.mcp.json` and the user's own), sorted. Read-only. */
+  claudeWithheldMcpServers: (workspacePath: string) =>
+    invoke<string[]>("claude_withheld_mcp_servers", { workspacePath }),
+>>>>>>> origin/main
   /** The hooks, MCP servers and skill shell commands the repo's own Claude Code config runs in this workspace, or null. Read-only. */
   repoHooksNotice: (workspacePath: string, workspaceId: string) =>
     invoke<RepoHooksNotice | null>("repo_hooks_notice", { workspacePath, workspaceId }),
+  /** Beside a stage that halted on repo hooks its run began with off (#2083):
+   *  the same, marked off with what the run still keeps off, as the stage
+   *  checks it; null when the config can't be read in full. Read-only. */
+  repoHooksHaltNotice: (runId: string, workspacePath: string) =>
+    invoke<RepoHooksNotice | null>("repo_hooks_halt_notice", { runId, workspacePath }),
   /** "Run with these" (#1596): approve what this version of the project's repo hooks runs (`repoHooksApproves`). */
   acknowledgeRepoHooks: (projectId: string, hash: string) =>
     invoke<void>("acknowledge_repo_hooks", { projectId, hash }),
@@ -3012,8 +3035,9 @@ export interface StageChoice {
 
 /** One row of the readiness card (mirrors Rust `readiness::ReadinessCheck`). */
 export interface ReadinessCheck {
-  /** `models` is built in the frontend (`modelRetirement.readinessRetirementCheck`), not by the backend. */
-  id: "claude" | "auth" | "codex" | "git" | "gh" | "disk" | "ollama" | "models";
+  /** `models` is built in the frontend (`modelRetirement.readinessRetirementCheck`), not by the backend.
+   *  `claude-settings` (#1937) shows only while a saved crew or Routine has a Claude Code CLI stage. */
+  id: "claude" | "auth" | "claude-settings" | "codex" | "git" | "gh" | "disk" | "ollama" | "models";
   label: string;
   status: "ok" | "warn" | "fail";
   /** The live value: a version, "Token found", "No answer in 3 s"… */

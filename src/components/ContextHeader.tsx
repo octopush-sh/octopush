@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, GitPullRequest, GitPullRequestArrow, Hammer, PackageX, Ticket, Wrench } from "lucide-react";
+import { CircleCheck, CircleDashed, CircleX, Copy, EthernetPort, GitBranch, GitPullRequest, GitPullRequestArrow, Hammer, Ticket, Wrench } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { INTENT_ICON, intentLabel, shipsNothing } from "../lib/missionIntent";
+import { INTENT_ICON, intentLabel } from "../lib/missionIntent";
 import { checksTitle } from "../lib/prChecks";
 import type { ChecksState, GitStatus, Issue, Pr, PrState, StatusCategory, Workspace } from "../lib/types";
 import { useParentIssuesStore } from "../stores/parentIssuesStore";
@@ -45,15 +45,6 @@ const CHECKS_STYLE: Record<ChecksState, { color: string; Icon: LucideIcon }> = {
   pending: { color: "text-octo-warning", Icon: CircleDashed },
   failing: { color: "text-octo-rouge", Icon: CircleX },
 };
-
-/** The ships-nothing glyph's tooltip: what the barrier holds, and where
- *  only git push is refused (#1786; bash, sh and dash terminals joined zsh
- *  in #1788). Talk's own shell is a bash that holds it, so it says
- *  "terminal". */
-export const SHIPS_NOTHING_TITLE =
-  "Runs locally, ships nothing: the pushes, pull requests, publishes and deploys an agent's commands ask for are refused. " +
-  "In Talk, in crews and in zsh, bash, sh and dash terminals, git, gh and the publish and deploy tools found on PATH are checked too; " +
-  "in a fish terminal, or one whose shell the barrier doesn't wrap, only git push is. A program that opens its own connection, or a tool called by its full path, isn't.";
 
 /** Mute `·` between atoms. Never a connector glyph — `⟶` is retired. */
 function Sep() {
@@ -138,10 +129,6 @@ interface Props {
   missionId?: string | null;
   /** The active mission's Execution axis: `sandbox` or `none`. */
   missionExecIsolation?: string | null;
-  /** The active mission's Git axis: `readonly` forces the sandbox on. With
-   *  the intent, it says whether the mission ships nothing, which adds a mute
-   *  PackageX glyph beside the Shield. */
-  missionGitIsolation?: string | null;
 }
 
 /** The name keeps this many characters before it truncates (#1354 review). */
@@ -231,7 +218,6 @@ export function ContextHeader({
   missionIntent = null,
   missionId = null,
   missionExecIsolation = null,
-  missionGitIsolation = null,
 }: Props) {
   const unstaged = gitStatus?.changedFiles.length ?? 0;
   const manualKey = workspace?.linkedIssueKey ?? null;
@@ -389,17 +375,7 @@ export function ContextHeader({
         {name}
       </span>
 
-      <HeaderSandbox missionId={missionId} execIsolation={missionExecIsolation} gitIsolation={missionGitIsolation} />
-
-      {shipsNothing(missionIntent, missionGitIsolation) && (
-        <span
-          data-tour="context-ships-nothing"
-          title={SHIPS_NOTHING_TITLE}
-          className="octo-pop-in flex h-7 w-5 flex-none items-center justify-center text-octo-mute"
-        >
-          <PackageX size={14} aria-hidden />
-        </span>
-      )}
+      <HeaderSandbox missionId={missionId} execIsolation={missionExecIsolation} />
 
       {/* The branch fact. Its popover is the mission card, one hover, click
           or Tab away. The grown boxes ignore the pointer and draw nothing;

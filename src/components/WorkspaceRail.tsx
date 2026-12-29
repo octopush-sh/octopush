@@ -1997,9 +1997,6 @@ function WorkspaceRow({
   const missionExec = useMissionsStore(
     (s) => s.missionByWorkspaceId[workspace?.id ?? ""]?.execIsolation ?? null,
   );
-  const missionGit = useMissionsStore(
-    (s) => s.missionByWorkspaceId[workspace?.id ?? ""]?.gitIsolation ?? null,
-  );
   const collisions = useWorkspaceCollisions(workspace?.id);
   // An archive of this mission is under way: "merged · archive?" waits.
   const archiving = useWorkspaceStore((s) => !!s.archivingIds[workspace?.id ?? ""]);
@@ -2029,12 +2026,11 @@ function WorkspaceRow({
   const name = workspace.name || "Mission";
 
   // Mission posture rides the monogram's tooltip: the intent word plus the
-  // read-only and sandboxed qualifiers. The ContextHeader carries the same
+  // sandboxed qualifier. The ContextHeader carries the same
   // posture in full, so the rail spends no glyph slot on it.
   const posture = missionIntent
     ? [
         `${intentLabel(missionIntent)} mission`,
-        missionGit === "readonly" ? "read-only" : null,
         missionExec === "sandbox" ? "sandboxed" : null,
       ]
         .filter(Boolean)

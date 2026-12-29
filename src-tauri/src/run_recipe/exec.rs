@@ -65,9 +65,9 @@ pub struct Context {
     pub root: PathBuf,
     pub thread_id: String,
     /// The conversation's posture now (`chat_engine::thread_posture`): its
-    /// mode in force, the mission's ship-nothing and sandbox.
+    /// mode in force and the mission's sandbox.
     pub posture: Posture,
-    /// The mission's write roots when it is sandboxed (`Some([])`: read-only).
+    /// The mission's write roots when it is sandboxed.
     pub mission_roots: Option<Vec<String>>,
     pub ports: Option<PortBlock>,
 }
@@ -81,8 +81,8 @@ impl Context {
 }
 
 /// The [`Context`] for running in `thread_id`, which must be one of
-/// `workspace_id`'s conversations. A mission that can't be read is the
-/// strictest: read-only.
+/// `workspace_id`'s conversations. With a mission that can't be read, it
+/// runs sandboxed.
 pub fn context(db: &Arc<Mutex<Db>>, workspace_id: &str, root: &Path, thread_id: &str) -> Result<Context, String> {
     let owner = db.lock().chat_thread_workspace(thread_id).map_err(|e| e.to_string())?;
     if owner.as_deref() != Some(workspace_id) {
@@ -91,9 +91,10 @@ pub fn context(db: &Arc<Mutex<Db>>, workspace_id: &str, root: &Path, thread_id: 
     let posture = crate::chat_engine::thread_posture(db, thread_id);
     let mission = db.lock().active_mission_for_workspace(workspace_id);
     let mission_roots = match mission {
-        Ok(Some(m)) => crate::orchestrator::sandbox::sandbox_write_roots(&m.git_isolation, &m.exec_isolation, &root.to_string_lossy()),
+        Ok(Some(m)) => crate::orchestrator::sandbox::mission_write_roots(&m, &root.to_string_lossy()),
         Ok(None) => None,
-        Err(_) => Some(Vec::new()),
+        // Whether the person sandboxed it can't be told, so it runs sandboxed.
+        Err(_) => Some(vec![root.to_string_lossy().into_owned()]),
     };
     let ports = crate::workspace_ports::ensure(&db.lock(), workspace_id);
     Ok(Context { workspace_id: workspace_id.to_string(), root: root.to_path_buf(), thread_id: thread_id.to_string(), posture, mission_roots, ports })

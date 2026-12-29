@@ -10,7 +10,9 @@ use crate::error::{AppError, AppResult};
 /// The intent taxonomy. `build`/`fix` are code missions (worktree default);
 /// `review`/`probe`/`design`/`perf`/`ops` arrive with later movements but the
 /// enum is validated from day one so the data model never holds a stray value.
-/// `test` tests a ticket in a disposable checkout and ships nothing (#1238).
+/// `test` tests a ticket in a disposable checkout and ends in a report
+/// (#1238). A purpose is a preset: it picks a crew, a brief, a checkout and
+/// whether a report is offered, never what an agent may do (#2155).
 pub const INTENTS: &[&str] = &["build", "fix", "review", "probe", "design", "perf", "ops", "test"];
 /// The git-state isolation axis.
 pub const GIT_ISOLATIONS: &[&str] = &["worktree", "readonly", "ephemeral", "pr"];
@@ -53,20 +55,29 @@ pub fn delivers(intent: &str) -> bool {
     matches!(intent, "build" | "fix" | "design" | "ops")
 }
 
-/// Whether a mission ships nothing (#1238): it may write, build and run in
-/// its checkout, but Octopush refuses what would change something elsewhere
-/// ([`crate::permissions::PolicyCtx::ships_nothing`]). Derived from the two
-/// stored axes and never stored, so it can't disagree with the intent. A
-/// `readonly` mission is stricter still (Plan only), so it isn't counted.
-pub fn ships_nothing(intent: &str, git_isolation: &str) -> bool {
-    !delivers(intent) && git_isolation != "readonly"
+/// Whether a mission ends in a report rather than in shipped work: Talk's
+/// director is offered `submit_findings` there ([`crate::findings::offered`]).
+/// Derived from the stored intent and never stored itself, so it can't
+/// disagree with it. It says nothing about what a person or their agents may
+/// do (#2155).
+pub fn reports_findings(intent: &str) -> bool {
+    !delivers(intent)
 }
 
-/// Whether moving a mission from one pair of axes to another loosens it. A
-/// mission's posture only gets stricter: a read-only one stays read-only
-/// (#1235), and one that ships nothing never becomes one that delivers.
+/// Whether the runs a Routine dispatches in a mission of these axes ship
+/// nothing: nobody watches them, so there the mission still holds them until
+/// a Routine carries its own posture (`orchestrator::launch::run_ships_nothing`,
+/// #2155). A `readonly` one confines them instead, read-only
+/// (`launch::run_git_isolation`), so it isn't counted.
+pub fn routines_ship_nothing(intent: &str, git_isolation: &str) -> bool {
+    reports_findings(intent) && git_isolation != "readonly"
+}
+
+/// Whether moving a mission from one pair of axes to another would lift what
+/// a Routine's runs are held to there: read-only (#1235), or shipping nothing.
+/// Asked only where a Routine runs ([`ensure_for_workspace`]).
 pub fn loosens(intent: &str, git_isolation: &str, to_intent: &str, to_git_isolation: &str) -> bool {
-    (git_isolation == "readonly" && to_git_isolation != "readonly") || (ships_nothing(intent, git_isolation) && delivers(to_intent))
+    (git_isolation == "readonly" && to_git_isolation != "readonly") || (routines_ship_nothing(intent, git_isolation) && delivers(to_intent))
 }
 
 fn validate(intent: &str, git_isolation: &str, exec_isolation: &str) -> AppResult<()> {
@@ -77,7 +88,7 @@ fn validate(intent: &str, git_isolation: &str, exec_isolation: &str) -> AppResul
         return Err(AppError::Other(format!("unknown git isolation '{git_isolation}'")));
     }
     // New missions only: a row stored before this rule keeps loading, and a
-    // non-delivering one on a writer checkout reads as ship-nothing.
+    // non-delivering one on a writer checkout still ends in a report.
     if intent == "test" && git_isolation != "ephemeral" {
         return Err(AppError::Other(format!(
             "a 'test' mission runs in a throwaway checkout, so its git isolation must be 'ephemeral' (got '{git_isolation}')"
@@ -94,9 +105,9 @@ fn validate(intent: &str, git_isolation: &str, exec_isolation: &str) -> AppResul
     Ok(())
 }
 
-/// Create a mission. Validates the two isolation axes; the writer-uniqueness
-/// invariant (never two active missions writing one checkout) is enforced by the
-/// partial unique index and surfaced as a legible error from `insert_mission`.
+/// Create a mission. Validates the two isolation axes; a workspace's one
+/// active mission, or its several on `readonly`, is kept by the partial unique
+/// index and surfaced as a legible error from `insert_mission`.
 #[allow(clippy::too_many_arguments)]
 pub fn create(
     db: &Db,
@@ -109,12 +120,13 @@ pub fn create(
     linked_issue_key: Option<&str>,
 ) -> AppResult<MissionRow> {
     validate(intent, git_isolation, exec_isolation)?;
-    // One workspace, one isolation mode. A workspace may host several active
-    // missions (readonly review/probe share a checkout), but they must ALL agree
-    // on git_isolation — because execution confinement is resolved from
-    // `active_mission_for_workspace` (any active mission), so a mix of readonly +
-    // writer missions on one checkout could let a readonly agent resolve as a
-    // writer and modify the checkout. Reject the mix at the source.
+    // One workspace, one git state. A workspace may have several active
+    // missions only when they are all on `readonly`, and what a Routine's run
+    // there is held to is read from any one of them
+    // (`active_mission_for_workspace`), so they must agree: a mix is refused
+    // here. This says nothing of who writes: `readonly` confines a Routine's
+    // runs alone (#2155), and a person's agents may write the checkout from
+    // each of those missions.
     if let Some(ws) = workspace_id {
         if let Some(other) = db.conflicting_active_isolation(ws, git_isolation)? {
             return Err(AppError::Other(format!(
@@ -160,11 +172,14 @@ pub fn ensure_for_workspace(
         // are never silently discarded. Idempotent when nothing changed.
         if existing.intent != intent || existing.git_isolation != git_isolation {
             // Every re-pair comes through here (the app's wizard and the MCP
-            // binary's `create_workspace`), so none can lift a posture.
-            if loosens(&existing.intent, &existing.git_isolation, intent, git_isolation) {
+            // binary's `create_workspace`). A person's work isn't held by
+            // the pair, so it changes freely (#2155), except where a Routine
+            // runs: its runs are held through it and nobody watches them.
+            if loosens(&existing.intent, &existing.git_isolation, intent, git_isolation) && db.routine_runs_in(&ws.id)? {
                 return Err(AppError::Other(format!(
-                    "this workspace's mission is '{}' on '{}', and a mission can only get stricter, so it can't \
-                     become '{intent}' on '{git_isolation}'. Start that mission on a branch of its own.",
+                    "a Routine runs in this workspace, and its '{}' mission on '{}' holds what its runs may do, so it \
+                     can't become '{intent}' on '{git_isolation}'. Start that mission on a branch of its own, or move \
+                     the Routine first.",
                     existing.intent, existing.git_isolation
                 )));
             }
@@ -190,15 +205,17 @@ pub fn ensure_for_workspace(
 mod tests {
     use super::*;
 
-    /// Every (intent, git-state) pair: whether it delivers, whether it ships
-    /// nothing, and whether a new mission may take it.
+    /// Every (intent, git-state) pair: whether it delivers or ends in a report,
+    /// whether a Routine's runs ship nothing there, and whether a new mission
+    /// may take it.
     #[test]
-    fn the_posture_of_every_intent_and_git_state() {
+    fn what_every_intent_and_git_state_is() {
         for intent in INTENTS {
             for git in GIT_ISOLATIONS {
                 let delivering = matches!(*intent, "build" | "fix" | "design" | "ops");
                 assert_eq!(delivers(intent), delivering, "{intent}");
-                assert_eq!(ships_nothing(intent, git), !delivering && *git != "readonly", "{intent} on {git}");
+                assert_eq!(reports_findings(intent), !delivering, "{intent}");
+                assert_eq!(routines_ship_nothing(intent, git), !delivering && *git != "readonly", "{intent} on {git}");
                 let allowed = match *intent {
                     "test" => *git == "ephemeral",
                     _ if delivering => true,
@@ -211,57 +228,66 @@ mod tests {
                 }
             }
         }
-        assert!(ships_nothing("test", "ephemeral") && !ships_nothing("build", "ephemeral"));
+        assert!(routines_ship_nothing("test", "ephemeral") && !routines_ship_nothing("build", "ephemeral"));
     }
 
     /// A row `octopush-mcp` could store before the rule (`review` on its own
-    /// worktree) still loads, and reads as ship-nothing: it only narrows.
+    /// worktree) still loads, and still ends in a report.
     #[test]
-    fn a_stored_review_on_a_worktree_reads_as_ship_nothing() {
+    fn a_stored_review_on_a_worktree_still_reports() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let db = Db::open(tmp.path()).unwrap();
         db.insert_project("p1", "P", "/tmp/octo-mission-posture").unwrap();
         db.insert_mission("m1", None, "p1", "review", "Old review", "active", None, "worktree", "none", "{}").unwrap();
         let m = db.get_mission("m1").unwrap().expect("the old row loads");
-        assert!(ships_nothing(&m.intent, &m.git_isolation));
+        assert!(reports_findings(&m.intent) && routines_ship_nothing(&m.intent, &m.git_isolation));
         assert!(create(&db, "p1", "review", "New review", "worktree", "none", None, None).is_err(), "a new one is refused");
     }
 
-    /// A spike that runs locally (`probe` on `ephemeral`, the wizard's "Runs
-    /// locally, ships nothing") ships nothing, and its Talk keeps the mode it
-    /// chose: only a read-only mission forces Plan only.
+    /// A purpose is a preset (#2155): whatever a mission is for, and one made
+    /// as read-only before too, its conversation runs in the mode it was
+    /// given (one never chosen is Edit freely, as anywhere), with the switch
+    /// live, its commands under no sandbox but the one the person chose, and
+    /// nothing held to shipping nothing.
     #[test]
-    fn a_local_spike_ships_nothing_and_talk_is_not_forced_to_plan_only() {
+    fn no_purpose_decides_what_a_conversation_may_do() {
         use crate::permissions::{thread_mode_state, Mode, ThreadModeState};
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let db = parking_lot::Mutex::new(Db::open(tmp.path()).unwrap());
-        let thread = {
-            let d = db.lock();
-            d.insert_project("p1", "P", "/tmp/octo-mission-spike").unwrap();
-            d.insert_workspace("w1", "p1", "spike", "Try it", "spike/try-it", None, "", None).unwrap();
-            let ws = d.get_workspace("w1").unwrap().unwrap();
-            let m = ensure_for_workspace(&d, &ws, "probe", "ephemeral").expect("a local spike is allowed");
-            assert_eq!((m.intent.as_str(), m.git_isolation.as_str()), ("probe", "ephemeral"));
-            assert!(ships_nothing(&m.intent, &m.git_isolation), "it ships nothing");
-            d.create_chat_thread("w1", "Spike").unwrap().id
-        };
-        assert_eq!(
-            thread_mode_state(&db, &thread),
-            ThreadModeState { stored: Mode::Edit, effective: Mode::Edit, forced: false },
-            "Talk isn't forced to Plan only"
-        );
-        let m = db.lock().active_mission_for_workspace("w1").unwrap().unwrap();
-        assert!(crate::permissions::mission_ships_nothing(&Ok(Some(m))), "its commands meet the ship-nothing check");
+        let missions = [("test", "ephemeral"), ("probe", "ephemeral"), ("review", "readonly"), ("perf", "readonly"), ("review", "worktree"), ("build", "worktree")];
+        for (intent, git) in missions {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            let db = parking_lot::Mutex::new(Db::open(tmp.path()).unwrap());
+            let thread = {
+                let d = db.lock();
+                d.insert_project("p1", "P", "/tmp/octo-mission-preset").unwrap();
+                d.insert_workspace("w1", "p1", "sample", "Try it", "sample/try-it", None, "", None).unwrap();
+                d.insert_mission("m1", Some("w1"), "p1", intent, "Try it", "active", None, git, "none", "{}").unwrap();
+                d.create_chat_thread("w1", "Sample").unwrap().id
+            };
+            let state = |mode: Mode| ThreadModeState { stored: mode, effective: mode, forced: false };
+            assert_eq!(thread_mode_state(&db, &thread), state(Mode::Edit), "{intent} on {git}: never chosen");
+            for mode in [Mode::Plan, Mode::Ask, Mode::Edit] {
+                db.lock().set_thread_permission_mode(&thread, mode).unwrap();
+                assert_eq!(thread_mode_state(&db, &thread), state(mode), "{intent} on {git}");
+            }
+            let posture = crate::chat_engine::thread_posture(&db, &thread);
+            assert_eq!((posture.ships_nothing, posture.sandboxed), (false, false), "{intent} on {git}");
+            db.lock().update_mission_exec_isolation("m1", "sandbox").unwrap();
+            assert!(crate::chat_engine::thread_posture(&db, &thread).sandboxed, "{intent} on {git}: the person's own sandbox");
+        }
     }
 
-    /// Re-pairing a workspace's mission only ever makes it stricter, on the
-    /// one path the app's wizard and `octopush-mcp`'s `create_workspace` share.
+    /// Re-pairing a workspace's mission, on the one path the app's wizard and
+    /// `octopush-mcp`'s `create_workspace` share: a person's mission becomes
+    /// what they choose (#2155), and one a Routine runs in never lifts what
+    /// its runs are held to.
     #[test]
-    fn a_re_pair_never_loosens_a_mission() {
+    fn a_re_pair_loosens_a_mission_only_where_no_routine_runs() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let db = Db::open(tmp.path()).unwrap();
         db.insert_project("p1", "P", "/tmp/octo-mission-repair").unwrap();
-        let refused = [
+        let pipeline = db.insert_pipeline("Sample crew", "d", false).unwrap();
+        db.insert_pipeline_stage(&pipeline, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let loosening = [
             (("review", "readonly"), ("build", "worktree")),
             (("probe", "readonly"), ("test", "ephemeral")),
             (("perf", "readonly"), ("fix", "pr")),
@@ -269,31 +295,60 @@ mod tests {
             (("test", "ephemeral"), ("fix", "ephemeral")),
             (("review", "worktree"), ("build", "worktree")),
         ];
-        let allowed = [
+        let others = [
             (("build", "worktree"), ("fix", "worktree")),
             (("build", "worktree"), ("test", "ephemeral")),
             (("test", "ephemeral"), ("review", "readonly")),
             (("test", "ephemeral"), ("review", "ephemeral")),
         ];
-        for (i, ((from_i, from_g), (to_i, to_g))) in refused.iter().chain(allowed.iter()).enumerate() {
-            let ws = format!("w{i}");
-            db.insert_workspace(&ws, "p1", &ws, "t", &format!("b{i}"), None, "", None).unwrap();
-            db.insert_mission(&format!("m{i}"), Some(ws.as_str()), "p1", from_i, "t", "active", None, from_g, "none", "{}").unwrap();
-            let row = db.get_workspace(&ws).unwrap().unwrap();
-            let result = ensure_for_workspace(&db, &row, to_i, to_g);
-            let m = db.active_mission_for_workspace(&ws).unwrap().unwrap();
-            if i < refused.len() {
-                let err = result.expect_err(&format!("{from_i}/{from_g} → {to_i}/{to_g}")).to_string();
-                assert!(err.contains("can only get stricter"), "{err}");
-                assert_eq!((m.intent.as_str(), m.git_isolation.as_str()), (*from_i, *from_g), "the mission is untouched");
-            } else {
-                result.unwrap();
-                assert_eq!((m.intent.as_str(), m.git_isolation.as_str()), (*to_i, *to_g));
+        /// What runs in the workspace.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Runs {
+            Nothing,
+            PersonsRun,
+            Routine,
+            RoutinesRun,
+            RoutinesEndedRun,
+        }
+        let mut n = 0;
+        for runs in [Runs::Nothing, Runs::PersonsRun, Runs::Routine, Runs::RoutinesRun, Runs::RoutinesEndedRun] {
+            for (i, ((from_i, from_g), (to_i, to_g))) in loosening.iter().chain(others.iter()).enumerate() {
+                n += 1;
+                let ws = format!("w{n}");
+                db.insert_workspace(&ws, "p1", &ws, "t", &format!("b{n}"), None, "", None).unwrap();
+                db.insert_mission(&format!("m{n}"), Some(ws.as_str()), "p1", from_i, "t", "active", None, from_g, "none", "{}").unwrap();
+                match runs {
+                    Runs::Nothing => {}
+                    Runs::Routine => {
+                        let input = serde_json::json!({
+                            "name": "Sample", "projectId": "p1", "pipelineId": pipeline, "scheduleKind": "interval",
+                            "scheduleSpec": "3600", "workspaceMode": "fixed", "fixedWorkspaceId": ws,
+                        });
+                        db.insert_routine(&format!("r{n}"), &serde_json::from_value(input).unwrap(), None, false).unwrap();
+                    }
+                    Runs::PersonsRun | Runs::RoutinesRun | Runs::RoutinesEndedRun => {
+                        let run = db.create_run(&ws, &pipeline, "t", None, None, &[]).unwrap();
+                        if runs != Runs::PersonsRun {
+                            db.stamp_run_routine(&run, "deleted-since").unwrap();
+                        }
+                        let ended = runs == Runs::RoutinesEndedRun;
+                        db.set_run_status(&run, if ended { "completed" } else { "paused" }, ended).unwrap();
+                    }
+                }
+                let row = db.get_workspace(&ws).unwrap().unwrap();
+                let result = ensure_for_workspace(&db, &row, to_i, to_g);
+                let m = db.active_mission_for_workspace(&ws).unwrap().unwrap();
+                let now = (m.intent.as_str(), m.git_isolation.as_str());
+                if i < loosening.len() && matches!(runs, Runs::Routine | Runs::RoutinesRun) {
+                    let err = result.expect_err(&format!("{runs:?}: {from_i}/{from_g} → {to_i}/{to_g}")).to_string();
+                    assert!(err.contains("a Routine runs in this workspace"), "{err}");
+                    assert_eq!(now, (*from_i, *from_g), "the mission is untouched");
+                } else {
+                    result.unwrap();
+                    assert_eq!(now, (*to_i, *to_g), "{runs:?}");
+                }
             }
         }
-        // A read-only mission stays sandboxed with no write roots.
-        let m = db.active_mission_for_workspace("w0").unwrap().unwrap();
-        assert_eq!(crate::orchestrator::sandbox::sandbox_write_roots(&m.git_isolation, &m.exec_isolation, "/ws"), Some(vec![]));
         // The app's command pairs through the same function.
         assert!(include_str!("commands.rs").contains("crate::mission::ensure_for_workspace(&db, &ws, intent, git_isolation)?;"));
     }
