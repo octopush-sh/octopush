@@ -186,6 +186,38 @@ describe("DiffView", () => {
       expect(collapsedOf(container, "a.png")).toBe("false");
     });
 
+    it("in a diff of only binaries the card takes the focus: v, Space and o act on it (#2018)", () => {
+      const binary = (path: string, changeType: DiffFile["changeType"] = "modified"): DiffFile => ({
+        filePath: path, changeType, hunks: [],
+        fileHeader: `diff --git a/${path} b/${path}\nindex 1111111..2222222 100644\nBinary files a/${path} and b/${path} differ\n`,
+      });
+      const [onOpen, onAccept, onWhy] = [vi.fn(), vi.fn(), vi.fn()];
+      const props = { workspacePath: "/w", onAccept, onReject: vi.fn(), onWhy, onOpen };
+      const { container } = render(<DiffView files={[binary("a.png"), binary("b.zip", "deleted")]} {...props} />);
+      const head = (path: string) => section(container, path).querySelector("[data-card-focused]");
+      expect(head("a.png")).toHaveAttribute("data-card-focused", "true");
+      expect(head("a.png")).toHaveAttribute("data-tour", "review-file-card-focus");
+
+      fireEvent.keyDown(window, { key: "v" });
+      expect(markIn(container, "a.png")).toHaveAttribute("aria-pressed", "true");
+      expect(collapsedOf(container, "a.png")).toBe("true");
+      fireEvent.keyDown(window, { key: " " });
+      expect(collapsedOf(container, "a.png")).toBe("false");
+      fireEvent.keyDown(window, { key: "o" });
+      expect(onOpen).toHaveBeenCalledWith("a.png", 1);
+      // No hunk to accept or ask about.
+      for (const key of ["a", "w"]) fireEvent.keyDown(window, { key });
+      expect(onAccept).not.toHaveBeenCalled();
+      expect(onWhy).not.toHaveBeenCalled();
+
+      // j moves to the next card; a deleted file has nothing to open.
+      fireEvent.keyDown(window, { key: "j" });
+      expect(head("a.png")).toHaveAttribute("data-card-focused", "false");
+      expect(head("b.zip")).toHaveAttribute("data-card-focused", "true");
+      fireEvent.keyDown(window, { key: "o" });
+      expect(onOpen).toHaveBeenCalledTimes(1);
+    });
+
     it("keeps marks on unchanged files across a refetch, and after a hunk leaves", () => {
       const { container, queryByText, rerender } = render(
         view([file("src/a.ts", "one", "two"), file("src/b.ts", "b")]),

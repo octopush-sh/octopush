@@ -34,6 +34,8 @@ interface Props {
    *  are read from it, on disk or from git. */
   root?: string;
   focusedHunk: number;
+  /** The keyboard focus is on the card itself: a file with no hunk. */
+  cardFocused?: boolean;
   viewed: boolean;
   collapsed: boolean;
   /** This file changed after it was marked viewed (cleared on re-mark). */
@@ -78,6 +80,7 @@ export function FileDiffSection({
   workspacePath,
   root,
   focusedHunk,
+  cardFocused = false,
   viewed,
   collapsed,
   changedSinceViewed = false,
@@ -166,8 +169,14 @@ export function FileDiffSection({
           first to go when the column narrows (`.octo-filehead`, styles.css).
           Its cell is `flex-1 min-w-0`, so the box elides into a DEFINITE
           width (design-system E1): a cell sized from its own text left
-          WebKit cutting the path's head with no ellipsis (#868). */}
-      <div className="octo-filehead flex h-10 items-center gap-2 bg-octo-card-head pl-3 pr-1.5">
+          WebKit cutting the path's head with no ellipsis (#868). A focused
+          card (no hunk to focus) wears a hunk rail's brass edge. */}
+      <div
+        data-card-focused={cardFocused}
+        data-tour={cardFocused ? tourId("review-file-card-focus") : undefined}
+        className="octo-filehead flex h-10 items-center gap-2 bg-octo-card-head pl-3 pr-1.5 transition-[box-shadow] duration-[var(--dur-quick)] ease-[var(--ease-octo)]"
+        style={{ boxShadow: cardFocused ? "inset 2px 0 0 var(--color-octo-brass)" : undefined }}
+      >
         <span
           role="img"
           aria-label={STATUS_WORD[status]}
