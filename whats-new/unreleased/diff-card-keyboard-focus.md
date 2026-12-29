@@ -2,6 +2,7 @@
 title: The keyboard reaches a binary file's card in Review
 kind: fix
 area: app
+scenario: review-images
 steps:
   - open: mode/review
     target: review-file-card-focus
