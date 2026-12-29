@@ -41,7 +41,9 @@ export interface StatusLineOptions {
   role?: "status" | "alert";
   tour?: string;
   testId?: string;
-  /** Extra classes once open, for a line in a box of a fixed height. */
+  /** Extra classes once open, for a line in a box of a fixed height. A line
+   *  given them scrolls, so while open it takes the focus too, and the keys
+   *  scroll it (#2000). */
   openClassName?: string;
   /** Called when it opens or folds. */
   onOpenChange?: (open: boolean) => void;
@@ -117,6 +119,7 @@ export function useStatusLine({
   }, []);
 
   const expandable = more || cut || !folded;
+  const scrolls = open && openClassName !== "";
   const line = (
     // The grid-rows idiom (design-system §6), from the folded height: the
     // text is one element throughout, so it is read once and a selection in
@@ -137,11 +140,12 @@ export function useStatusLine({
           data-tour={tour}
           data-testid={testId}
           data-open={open || undefined}
+          tabIndex={scrolls ? 0 : undefined}
           title={title ?? whole}
           onScroll={folded ? stay : undefined}
           className={`octo-selectable min-w-0 cursor-text ${
             !folded
-              ? `block whitespace-pre-wrap break-words ${openClassName}`
+              ? `block whitespace-pre-wrap break-words ${openClassName} ${scrolls ? `rounded-control ${FOCUS_RING}` : ""}`
               : lines === 1
                 ? "block truncate"
                 : "line-clamp-(--lines) whitespace-pre-wrap break-words"
