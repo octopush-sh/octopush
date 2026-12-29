@@ -27,6 +27,12 @@ pub(crate) fn pty_server_bin() -> PathBuf {
     sidecar_bin(PTY_SERVER, &["OCTOPUSH_PTY_SERVER_BIN", "CARGO_BIN_EXE_octopush-pty-server"])
 }
 
+/// Make `dir` a repository of its own, with no remote, so a git command a test
+/// types there never reaches one above it.
+pub(crate) fn own_repo(dir: &Path) {
+    crate::git_ops::init_repo(dir).unwrap();
+}
+
 /// The real `octopush-mcp` binary, found as [`pty_server_bin`] finds the
 /// daemon (`OCTOPUSH_MCP_BIN` overrides): what a ship-nothing workspace's
 /// PATH shims call (`ship_barrier`). Requires `cargo build --bins` (CI does).
@@ -117,6 +123,23 @@ fn why_unusable(p: &Path) -> Option<String> {
         }
     }
     None
+}
+
+
+/// Whether a command run through `sandbox-exec` worked ([`sandbox_started`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn ran(command: &mut std::process::Command) -> bool {
+    let out = command.output().unwrap();
+    sandbox_started(&out);
+    out.status.success()
+}
+
+/// Stop the test when `sandbox-exec` didn't start what it was given, which
+/// would pass for a refusal, with how it ended and what it said.
+#[cfg(target_os = "macos")]
+pub(crate) fn sandbox_started(out: &std::process::Output) {
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code().is_some() && !said.lines().any(|l| l.starts_with("sandbox-exec: ")), "{}: {said}", out.status);
 }
 
 #[cfg(test)]

@@ -730,13 +730,17 @@ describe("GenesisPrompt desk (#1341)", () => {
     expect(onSketch).not.toHaveBeenCalled();
     fireEvent.click(cta);
     await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "habit-tracker", null));
-    // A name of the user's wins; cleared, the derived one is back; words no
-    // slug comes from still get a folder name.
+    // A name of the user's wins, accents and all; cleared, the derived one is
+    // back, accented letters kept as plain ones (#2028); words no slug comes
+    // from still get a folder name.
     fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "h\u00e1bitos" } });
     fireEvent.click(cta);
     await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("a habit tracker", "h\u00e1bitos", null));
     fireEvent.change(screen.getByLabelText("Project name"), { target: { value: "" } });
-    for (const words of ["\u00bf\u00a1\u2026!?", "\u00e1\u00e9 \u00f1"]) {
+    fireEvent.change(brief(), { target: { value: "p\u00e1gina de recetas" } });
+    fireEvent.click(cta);
+    await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith("p\u00e1gina de recetas", "pagina-recetas", null));
+    for (const words of ["\u00bf\u00a1\u2026!?", "\u6771\u4eac\u306e\u5929\u6c17"]) {
       fireEvent.change(brief(), { target: { value: words } });
       fireEvent.click(cta);
       await waitFor(() => expect(onSketch).toHaveBeenLastCalledWith(words, "new-project", null));

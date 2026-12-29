@@ -222,7 +222,7 @@ impl Boundary {
         let hardening = crate::talk_shell::git_hardening_after(None);
         let count = hardening.iter().find(|(k, _)| k == "GIT_CONFIG_COUNT").map(|(_, v)| v.clone());
         command.envs(hardening);
-        command.envs(self.barrier.env(&path, count.as_deref()));
+        command.envs(self.barrier.env(&path, count.as_deref())).env(crate::ship_barrier::RUN_ENV, "1");
         command.current_dir(&self.workspace);
         Ok(command)
     }

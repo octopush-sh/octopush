@@ -18,7 +18,13 @@
     { "task": "PROJ-12.5: add the login form", "key": null, "projectKey": "PROJ", "expect": "PROJ-12-5-add-login-form" },
     { "task": "Wire the sample story", "key": "ST-1.1", "projectKey": null, "expect": "ST-1.1-wire-sample-story" },
     { "task": "GUIDE-3753.fix the thing", "key": null, "projectKey": "GUIDE", "expect": "GUIDE-3753-fix" },
-    { "task": "İstanbul café naïve résumé", "key": null, "projectKey": null, "expect": "istanbul-caf-nave-rsum" },
+    { "task": "İstanbul café naïve résumé", "key": null, "projectKey": null, "expect": "istanbul-cafe-naive-resume" },
+    { "task": "página de recetas", "key": null, "projectKey": null, "expect": "pagina-recetas" },
+    { "task": "Quiero una aplicación para el diseño de mi tienda", "key": null, "projectKey": null, "expect": "diseno-tienda" },
+    { "task": "Straße über Łódź Ærø", "key": null, "projectKey": null, "expect": "strasse-uber-lodz-aero" },
+    { "task": "ÜBER DIE GRÖßE", "key": "OCT-7", "projectKey": null, "expect": "OCT-7-uber-die-grosse" },
+    { "task": "東京の天気アプリ", "key": null, "projectKey": null, "expect": "" },
+    { "task": "Приложение для заметок", "key": "OCT-8", "projectKey": null, "expect": "OCT-8" },
     { "task": "supercalifragilisticexpialidocious antidisestablishmentarianism pneumonoultramicroscopicsilicovolcanoconiosis floccinaucinihilipilification", "key": "VERYLONGPROJECTKEY-123456", "projectKey": null, "expect": "VERYLONGPROJECTKEY-123456-supercalifragilisticexpi" }
   ]
 }

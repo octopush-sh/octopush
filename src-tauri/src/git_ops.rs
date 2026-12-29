@@ -1741,11 +1741,10 @@ pub fn reset_head(path: &Path, mode: &str, target: Option<&str>) -> AppResult<St
     if target.starts_with('-') {
         return Err(AppError::Other(format!("invalid reset target '{target}'")));
     }
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::with_hooks(path)
         .arg("reset")
         .arg(format!("--{mode}"))
         .arg(target)
-        .current_dir(path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git reset: {e}")))?;
     let combined = format!(
@@ -1764,12 +1763,11 @@ pub fn reset_head(path: &Path, mode: &str, target: Option<&str>) -> AppResult<St
 /// `git clean -fd` — remove untracked files and directories. Returns the
 /// removed paths (as git reports them, e.g. `docs/` for a directory).
 pub fn clean_untracked(path: &Path) -> AppResult<Vec<String>> {
-    let output = std::process::Command::new("git")
+    let output = crate::own_git::on_index(path)
         .args(["clean", "-fd"])
         // The "Removing <path>" lines parsed below are localized; force C so
         // the parse works regardless of the user's git locale.
         .env("LC_ALL", "C")
-        .current_dir(path)
         .output()
         .map_err(|e| AppError::Other(format!("failed to run git clean: {e}")))?;
     if !output.status.success() {

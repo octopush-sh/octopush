@@ -1471,6 +1471,7 @@ mod workspace_tests {
         let root = wt.path().to_string_lossy().into_owned();
         db.insert_project("p", "P", "/tmp/octo-ports6-p").unwrap();
         db.insert_workspace("w1", "p", "a", "", "feat/a", Some(&root), "", None).unwrap();
+        let db = parking_lot::Mutex::new(db);
         let block = crate::workspace_ports::ensure_for_root(&db, &root).expect("a block");
         let mut guard = crate::context_guard::ContextGuard::auto_configure("s-ports", wt.path());
         guard.set_ports(block);
@@ -3385,6 +3386,149 @@ mod editor_detection_tests {
         #[cfg(unix)]
         assert!(binary_on_path("sh"));
         assert!(!binary_on_path("definitely-not-a-real-binary-xyz"));
+    }
+
+    // A synthetic machine: an empty PATH dir, a system Applications folder and
+    // a HOME with its own Applications folder (#1993).
+    struct Machine {
+        _root: tempfile::TempDir,
+        bin: std::path::PathBuf,
+        system_apps: std::path::PathBuf,
+        home_apps: std::path::PathBuf,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path().join("bin");
+            let system_apps = root.path().join("Applications");
+            let home_apps = root.path().join("home/Applications");
+            for d in [&bin, &system_apps, &home_apps] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            Machine { _root: root, bin, system_apps, home_apps }
+        }
+        fn path_var(&self) -> std::ffi::OsString {
+            self.bin.clone().into_os_string()
+        }
+        fn app_dirs(&self) -> Vec<std::path::PathBuf> {
+            vec![self.system_apps.clone(), self.home_apps.clone()]
+        }
+        /// Puts the `cursor` CLI inside `bundle` in `apps`; returns its path.
+        fn install_bundle(&self, apps: &std::path::Path, bundle: &str) -> std::path::PathBuf {
+            let cli = apps.join(bundle).join("Contents/Resources/app/bin/cursor");
+            std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+            std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+            cli
+        }
+        fn detect(&self) -> Vec<crate::commands::EditorChoice> {
+            let path_var = self.path_var();
+            crate::commands::detect_editors_in(Some(path_var.as_os_str()), &self.app_dirs())
+        }
+    }
+
+    fn find<'a>(
+        found: &'a [crate::commands::EditorChoice],
+        id: &str,
+    ) -> Option<&'a crate::commands::EditorChoice> {
+        found.iter().find(|e| e.id == id)
+    }
+
+    #[test]
+    fn detects_grok_build_from_its_bundle_alone() {
+        let m = Machine::new();
+        let cli = m.install_bundle(&m.home_apps, "Grok Build.app");
+        let found = m.detect();
+        let cursor = find(&found, "cursor").expect("the renamed app is still detected");
+        assert_eq!(cursor.name, "Grok Build");
+        assert_eq!(cursor.command, cli.to_string_lossy());
+    }
+
+    #[test]
+    fn detects_cursor_from_the_old_bundle_alone() {
+        let m = Machine::new();
+        let cli = m.install_bundle(&m.system_apps, "Cursor.app");
+        let found = m.detect();
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!(cursor.name, "Cursor");
+        assert_eq!(cursor.command, cli.to_string_lossy());
+    }
+
+    #[test]
+    fn prefers_grok_build_when_both_bundles_exist() {
+        let m = Machine::new();
+        m.install_bundle(&m.system_apps, "Cursor.app");
+        let grok = m.install_bundle(&m.home_apps, "Grok Build.app");
+        let found = m.detect();
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!(cursor.id, "cursor", "the saved choice keeps its id");
+        assert_eq!(cursor.name, "Grok Build");
+        assert_eq!(cursor.command, grok.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_on_path_falls_back_to_the_bundle() {
+        let m = Machine::new();
+        let gone = m.system_apps.join("Cursor.app/Contents/Resources/app/bin/cursor");
+        std::os::unix::fs::symlink(&gone, m.bin.join("cursor")).unwrap();
+        std::os::unix::fs::symlink(m.bin.join("no-such-code"), m.bin.join("code")).unwrap();
+        let grok = m.install_bundle(&m.system_apps, "Grok Build.app");
+
+        let found = m.detect();
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!(cursor.name, "Grok Build");
+        assert_eq!(cursor.command, grok.to_string_lossy());
+        assert!(find(&found, "vscode").is_none(), "a link to nothing isn't an editor");
+
+        // A saved `cursor` opens the bundle's CLI; an unknown command runs as written.
+        let path_var = m.path_var();
+        assert_eq!(
+            crate::commands::resolve_editor_program("cursor", Some(path_var.as_os_str()), &m.app_dirs()),
+            grok
+        );
+        assert_eq!(
+            crate::commands::resolve_editor_program("nvim", Some(path_var.as_os_str()), &m.app_dirs()),
+            std::path::PathBuf::from("nvim")
+        );
+    }
+
+    #[test]
+    fn an_editor_on_path_is_found_as_today() {
+        let m = Machine::new();
+        std::fs::write(m.bin.join("code"), "#!/bin/sh\n").unwrap();
+        std::fs::write(m.bin.join("cursor"), "#!/bin/sh\n").unwrap();
+        m.install_bundle(&m.system_apps, "Grok Build.app");
+
+        let found = m.detect();
+        let code = find(&found, "vscode").unwrap();
+        assert_eq!((code.name.as_str(), code.command.as_str()), ("VS Code", "code"));
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!((cursor.name.as_str(), cursor.command.as_str()), ("Cursor", "cursor"));
+        assert!(find(&found, "zed").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cursor_link_into_grok_build_is_named_grok_build() {
+        let m = Machine::new();
+        let grok = m.install_bundle(&m.system_apps, "Grok Build.app");
+        std::os::unix::fs::symlink(&grok, m.bin.join("cursor")).unwrap();
+        let found = m.detect();
+        let cursor = find(&found, "cursor").unwrap();
+        assert_eq!((cursor.name.as_str(), cursor.command.as_str()), ("Grok Build", "cursor"));
+    }
+
+    #[test]
+    fn editor_spawn_error_names_the_command_and_why() {
+        use crate::commands::editor_spawn_error;
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let msg = editor_spawn_error("cursor", &missing);
+        assert!(msg.contains("`cursor`"), "{msg}");
+        assert!(msg.contains("moved or renamed"), "{msg}");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let msg = editor_spawn_error("/opt/zed", &denied);
+        assert!(msg.contains("`/opt/zed`") && msg.contains("didn't start"), "{msg}");
     }
 }
 
@@ -6324,11 +6468,20 @@ mod orchestrator_tests {
         assert!(stages[0].error.as_deref().unwrap().contains("stopped by the director"));
     }
 
-    /// In a workspace whose mission ships nothing a crew with a Codex stage
-    /// or an action role doesn't start (#1275): refused before any other
-    /// gate, so nothing about the run changes. A Codex escalation model counts.
+    /// A run a Routine dispatched: what holds it is the run's own stamp
+    /// (#2155), as `Orchestrator::dispatch_run` leaves it.
+    fn routines_run(db: &Arc<Mutex<Db>>, ws: &str, pipeline: &str) -> String {
+        let run = db.lock().create_run(ws, pipeline, "t", None, None, &[]).unwrap();
+        db.lock().stamp_run_routine(&run, "r-sample").unwrap();
+        run
+    }
+
+    /// A Routine's run in a mission that reports instead of delivering ships
+    /// nothing, so a crew with a Codex stage or an action role doesn't start
+    /// there (#1275): refused before any other gate, so nothing about the run
+    /// changes. A Codex escalation model counts.
     #[tokio::test]
-    async fn launch_run_refuses_a_codex_or_action_stage_in_a_mission_that_ships_nothing() {
+    async fn launch_run_refuses_a_codex_or_action_stage_in_a_routines_run_that_ships_nothing() {
         let (db, ws) = db_with_workspace();
         db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
@@ -6342,7 +6495,7 @@ mod orchestrator_tests {
             let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
             db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
             db.lock().insert_pipeline_stage(&pid, 1, role, model, substrate, false, None, 0, None, 25).unwrap();
-            let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+            let run_id = routines_run(&db, &ws, &pid);
             let err = crate::orchestrator::launch::launch_run(&orch, &db, &run_id, Some(5.0)).await.unwrap_err();
             assert!(err.to_string().contains(needle), "{role}: {err}");
             let run = db.lock().get_run(&run_id).unwrap().unwrap();
@@ -6360,19 +6513,19 @@ mod orchestrator_tests {
         assert!(why.contains("runs on Codex"), "{why}");
     }
 
-    /// Every path that drives a crew refuses a Codex stage in a mission that
-    /// ships nothing: Begin and a Routine (`run_to_pause`), the detached and
+    /// Every path that drives a crew refuses a Codex stage in a Routine's run
+    /// that ships nothing: its fire (`run_to_pause`), the detached and
     /// unattended worker (`drive_segment`), a checkpoint decision
     /// (`resolve_checkpoint`, as `dispatch_checkpoint` calls it) and a re-run
     /// (`rerun_from_stage`). Nothing runs.
     #[tokio::test]
-    async fn no_crew_drive_with_a_codex_stage_starts_in_a_mission_that_ships_nothing() {
+    async fn no_crew_drive_with_a_codex_stage_starts_in_a_routines_run_that_ships_nothing() {
         let (db, ws) = db_with_workspace();
         let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
         db.lock().insert_pipeline_stage(&pid, 1, "implement", "gpt-5-codex", "cli", false, None, 0, None, 25).unwrap();
-        let parked = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
-        let done = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let parked = routines_run(&db, &ws, &pid);
+        let done = routines_run(&db, &ws, &pid);
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
         let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(MockRunner));
         orch.request_pause(&parked);
@@ -6394,20 +6547,121 @@ mod orchestrator_tests {
         assert!(stages.iter().all(|s| s.started_at.is_none()), "no stage of the parked run ran");
     }
 
-    /// Slice 1's crew refusal is lifted (#1275): a crew of API and Claude
-    /// Code stages with no action role runs in a mission that ships nothing.
+    /// A stage's role, whether the driver held it to shipping nothing, its
+    /// sandbox, and the folders it may write.
+    type Held = (String, bool, String, Vec<String>);
+    /// Keeps what the driver held each stage to.
+    struct HeldRunner(Arc<Mutex<Vec<Held>>>);
+    #[async_trait::async_trait]
+    impl AgentRunner for HeldRunner {
+        async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+            self.0.lock().push((stage.role.clone(), ctx.ships_nothing, ctx.exec_isolation.clone(), ctx.allowed_write_roots.clone()));
+            MockRunner.run(stage, input, ctx).await
+        }
+    }
+
+    /// A run a person begins is held by no mission (#2155): in a test, review
+    /// or read-only one its Codex and action stages start, no stage is held to
+    /// shipping nothing or to a read-only sandbox, and an edit onto Codex goes
+    /// through.
     #[tokio::test]
-    async fn a_crew_without_codex_or_action_stages_runs_in_a_mission_that_ships_nothing() {
+    async fn a_persons_crew_runs_in_any_mission_as_in_a_build_one() {
+        for (intent, git) in [("test", "ephemeral"), ("review", "readonly"), ("probe", "ephemeral"), ("perf", "readonly"), ("build", "worktree")] {
+            let (db, ws) = db_with_workspace();
+            db.lock().insert_mission("m", Some(ws.as_str()), "p1", intent, "Sample", "active", None, git, "none", "{}").unwrap();
+            let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 0, "implement", "gpt-5-codex", "cli", false, None, 0, None, 25).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 1, "pull_request", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+            let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+            assert!(crate::orchestrator::launch::refuse_in_ship_nothing(&db, &run_id).is_ok(), "{intent} on {git}");
+            let stage = db.lock().list_run_stages(&run_id).unwrap()[1].id.clone();
+            assert!(crate::orchestrator::launch::refuse_edit_in_ship_nothing(&db, &run_id, &stage, Some("gpt-5-codex")).is_ok());
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(HeldRunner(Arc::clone(&held))));
+            // The secret guard still stands before a stage that ships: this
+            // folder is no repository it can read, so it asks the person.
+            assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Paused, "{intent} on {git}");
+            assert!(db.lock().list_run_stages(&run_id).unwrap()[1].secret_hold.is_some(), "{intent} on {git}");
+            assert_eq!(orch.resolve_checkpoint(&run_id, CheckpointAction::Approve).await.unwrap(), RunStatus::Completed, "{intent} on {git}");
+            let root = db.lock().get_workspace(&ws).unwrap().unwrap().worktree_path.unwrap_or_default();
+            let held = held.lock().clone();
+            assert_eq!(held.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), ["implement", "pull_request"], "{intent} on {git}");
+            for (role, ships_nothing, exec, roots) in held {
+                assert!(!ships_nothing, "{role} in {intent} on {git}");
+                assert_eq!((exec.as_str(), roots.len()), ("none", 1), "{role} in {intent} on {git}");
+                assert!(root.is_empty() || roots[0] == root, "{roots:?}");
+            }
+        }
+    }
+
+    /// What a run is held to comes from the run (#2155). A Routine's run keeps
+    /// what its workspace's mission holds it to, a mission that can't be read
+    /// counting as one that does; a person's is held by none; a First build is
+    /// held whatever the mission.
+    #[test]
+    fn what_holds_a_run_is_the_run_and_not_its_mission() {
+        use crate::orchestrator::launch::{routines_ship_nothing, run_git_isolation, run_ships_nothing};
         let (db, ws) = db_with_workspace();
         let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
-        db.lock().insert_pipeline_stage(&pid, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
-        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
-        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
-        assert!(crate::orchestrator::launch::refuse_in_ship_nothing(&db, &run_id).is_ok());
-        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
-        let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(MockRunner));
-        assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed);
+        let mine = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let routines = routines_run(&db, &ws, &pid);
+        let first_build = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        db.lock().conn_ref().execute("UPDATE runs SET posture = 'first_build' WHERE id = ?1", [&first_build]).unwrap();
+        db.lock().insert_mission("m", Some(ws.as_str()), "p1", "build", "Sample", "active", None, "worktree", "none", "{}").unwrap();
+        let d = db.lock();
+        let run = |id: &str| d.get_run(id).unwrap().unwrap();
+        let isolation = |id: &str| run_git_isolation(&d, &run(id), d.active_mission_for_workspace(&ws).unwrap().as_ref()).unwrap();
+        for (intent, git, ships, confined) in [
+            ("build", "worktree", false, false),
+            ("test", "ephemeral", true, false),
+            ("review", "ephemeral", true, false),
+            ("review", "worktree", true, false),
+            ("review", "readonly", false, true),
+            ("perf", "readonly", false, true),
+        ] {
+            d.update_mission_axes("m", intent, git).unwrap();
+            assert_eq!(run_ships_nothing(&d, &run(&routines)).unwrap(), ships, "a Routine's run in {intent} on {git}");
+            assert_eq!(isolation(&routines) == "readonly", confined, "a Routine's run in {intent} on {git}");
+            assert!(!run_ships_nothing(&d, &run(&mine)).unwrap(), "a person's run in {intent} on {git}");
+            assert_ne!(isolation(&mine), "readonly", "a person's run in {intent} on {git}");
+            assert!(run_ships_nothing(&d, &run(&first_build)).unwrap(), "a First build in {intent} on {git}");
+        }
+        // A mission that can't be read.
+        d.update_mission_axes("m", "build", "worktree").unwrap();
+        d.conn_ref().execute("UPDATE missions SET intent = x'ff'", []).unwrap();
+        assert!(d.active_mission_for_workspace(&ws).is_err());
+        assert!(routines_ship_nothing(&d, &ws));
+        assert!(run_ships_nothing(&d, &run(&routines)).unwrap());
+        assert!(!run_ships_nothing(&d, &run(&mine)).unwrap());
+    }
+
+    /// Slice 1's crew refusal is lifted (#1275): a crew of API and Claude
+    /// Code stages with no action role runs in a Routine's run that ships
+    /// nothing, and the driver holds each stage to it. In a read-only mission
+    /// it confines each one read-only instead: sandboxed, with no folder to
+    /// write.
+    #[tokio::test]
+    async fn a_crew_without_codex_or_action_stages_runs_in_a_routines_run_that_ships_nothing() {
+        for (intent, git, held) in [("test", "ephemeral", (true, "none", 1)), ("review", "ephemeral", (true, "none", 1)), ("review", "readonly", (false, "sandbox", 0)), ("build", "worktree", (false, "none", 1))] {
+            let (db, ws) = db_with_workspace();
+            let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+            db.lock().insert_pipeline_stage(&pid, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
+            let run_id = routines_run(&db, &ws, &pid);
+            db.lock().insert_mission("m", Some(ws.as_str()), "p1", intent, "Sample", "active", None, git, "none", "{}").unwrap();
+            assert!(crate::orchestrator::launch::refuse_in_ship_nothing(&db, &run_id).is_ok());
+            let stages = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+            let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(HeldRunner(Arc::clone(&stages))));
+            assert_eq!(orch.run_to_pause(&run_id).await.unwrap(), RunStatus::Completed);
+            let stages = stages.lock().clone();
+            assert_eq!(stages.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["plan", "implement"], "{intent} on {git}");
+            for (role, ships_nothing, exec, roots) in stages {
+                assert_eq!((ships_nothing, exec.as_str(), roots.len()), held, "{role} in {intent} on {git}");
+            }
+        }
     }
 
     /// A runner that, while the first stage runs, edits the next pending
@@ -6430,8 +6684,8 @@ mod orchestrator_tests {
         }
     }
 
-    /// Each stage is checked again right before it launches (#1275): a
-    /// pending stage switched onto Codex mid-run fails with the reason and
+    /// Each stage of a Routine's run that ships nothing is checked again right
+    /// before it launches (#1275): a pending stage switched onto Codex mid-run fails with the reason and
     /// never reaches its runner, and the run pauses.
     #[tokio::test]
     async fn a_stage_switched_onto_codex_mid_run_doesnt_launch() {
@@ -6439,7 +6693,7 @@ mod orchestrator_tests {
         let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
         db.lock().insert_pipeline_stage(&pid, 1, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
-        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let run_id = routines_run(&db, &ws, &pid);
         db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
         let ran = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
@@ -6452,16 +6706,16 @@ mod orchestrator_tests {
         assert_eq!(*ran.lock(), vec!["plan".to_string()], "the Codex stage never reached its runner");
     }
 
-    /// In a mission that ships nothing an edit that would put a stage on
+    /// In a Routine's run that ships nothing an edit that would put a stage on
     /// Codex is refused (#1275), the director's hot edit and a re-run's
     /// patch alike; other edits, and the same edit elsewhere, go through.
     #[tokio::test]
-    async fn an_edit_onto_codex_is_refused_in_a_mission_that_ships_nothing() {
+    async fn an_edit_onto_codex_is_refused_in_a_routines_run_that_ships_nothing() {
         let (db, ws) = db_with_workspace();
         let pid = db.lock().insert_pipeline("Crew", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&pid, 0, "implement", "claude-sonnet-5", "cli", false, None, 0, None, 25).unwrap();
-        let pending = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
-        let done = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let pending = routines_run(&db, &ws, &pid);
+        let done = routines_run(&db, &ws, &pid);
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
         let orch = Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(MockRunner));
         assert_eq!(orch.run_to_pause(&done).await.unwrap(), RunStatus::Completed);
@@ -6485,7 +6739,7 @@ mod orchestrator_tests {
         assert!(commands.contains("crate::orchestrator::launch::refuse_edit_in_ship_nothing(&state.db, &run_id, &stage_id, agent_model.as_deref())?;"));
     }
 
-    /// A stage launched before its workspace's mission came to ship nothing
+    /// A Routine's stage launched before its workspace's mission came to hold it
     /// is stopped once it does (#1275): the run pauses for recovery and the
     /// journal says why. A stage with an escalation policy too (#1955).
     #[tokio::test]
@@ -6513,7 +6767,7 @@ mod orchestrator_tests {
         let (db, ws) = db_with_workspace();
         let pid = db.lock().insert_pipeline("Stoppable", "d", false).unwrap();
         db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
-        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let run_id = routines_run(&db, &ws, &pid);
         db.lock().conn_ref().execute("UPDATE run_stages SET escalate_model = 'strong-m' WHERE run_id = ?1", [&run_id]).unwrap();
         let captured = Arc::new(Mutex::new(None));
         let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
@@ -6537,6 +6791,46 @@ mod orchestrator_tests {
         assert_eq!(stage.status, "failed");
         let journal = db.lock().list_stage_log(&stage.id).unwrap().join("\n");
         assert!(journal.contains("now ships nothing"), "{journal}");
+    }
+
+    /// A stage of a crew a person began goes on whatever its workspace's
+    /// mission becomes while it runs (#2155).
+    #[tokio::test]
+    async fn a_persons_stage_runs_on_when_its_mission_changes() {
+        /// Runs past the posture's check, unless its cancel flag is raised.
+        struct SlowRunner(Arc<Mutex<Option<bool>>>);
+        #[async_trait::async_trait]
+        impl AgentRunner for SlowRunner {
+            async fn run(&self, stage: &StageSpec, input: &StageInput, ctx: &StageContext) -> crate::error::AppResult<StageOutcome> {
+                let stopped = || ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
+                *self.0.lock() = Some(false);
+                for _ in 0..350 {
+                    if stopped() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                *self.0.lock() = Some(stopped());
+                MockRunner.run(stage, input, ctx).await
+            }
+        }
+        let (db, ws) = db_with_workspace();
+        let pid = db.lock().insert_pipeline("Sample", "d", false).unwrap();
+        db.lock().insert_pipeline_stage(&pid, 0, "plan", "m", "api", false, None, 0, None, 25).unwrap();
+        let run_id = db.lock().create_run(&ws, &pid, "t", None, None, &[]).unwrap();
+        let stopped = Arc::new(Mutex::new(None));
+        let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
+        let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, Box::new(SlowRunner(Arc::clone(&stopped)))));
+        let drive = tokio::spawn({
+            let orch = Arc::clone(&orch);
+            async move { orch.run_to_pause(&run_id).await }
+        });
+        while stopped.lock().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        db.lock().insert_mission("m-test", Some(ws.as_str()), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
+        assert_eq!(drive.await.unwrap().unwrap(), RunStatus::Completed);
+        assert_eq!(*stopped.lock(), Some(false), "nothing stopped it");
     }
 
     #[tokio::test]
@@ -10868,7 +11162,8 @@ mod orchestrator_tests {
         (Arc::new(Orchestrator::new_with_runner(Arc::clone(db), sink, runner).with_switches(switches.clone())), seen)
     }
 
-    /// The mission of workspace `w1` ships nothing from now on.
+    /// The mission of workspace `w1` is a test one from now on: a Routine's
+    /// runs there ship nothing, and a person's work isn't held (#2155).
     fn ship_nothing_in_w1(db: &Arc<Mutex<Db>>) {
         db.lock().insert_mission("m-test", Some("w1"), "p1", "test", "Test sample", "active", None, "ephemeral", "none", "{}").unwrap();
     }
@@ -10951,6 +11246,22 @@ mod orchestrator_tests {
         assert_eq!((rows.len(), rows[0].routine_ids.as_slice()), (1, ["r".to_string()].as_slice()));
     }
 
+    /// The review lists what a Routine's crew would run before its first fire
+    /// too: with the hooks off by the user's settings it asks nothing, except
+    /// in a mission that holds the Routine's runs, whose guard turns them on
+    /// (#2155).
+    #[tokio::test]
+    async fn the_review_reads_the_mission_a_routine_runs_in() {
+        let (db, _ws) = db_with_workspace();
+        let (_checkout, cli) = hooked_workspace(&db);
+        db.lock().insert_routine("r", &routine_input(&cli, "interval", "3600"), None, true).unwrap();
+        let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
+        assert!(crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved.is_empty());
+        ship_nothing_in_w1(&db);
+        let rows = crate::commands::unapproved_repo_hooks_in(&db, &off, None).await.unwrap().unapproved;
+        assert_eq!(rows.iter().map(|r| r.routine_ids.clone()).collect::<Vec<_>>(), [["r".to_string()]]);
+    }
+
     #[tokio::test]
     async fn the_mission_is_the_workspaces_own_not_that_of_another_row_of_its_folder() {
         let (db, _ws) = db_with_workspace();
@@ -10973,13 +11284,12 @@ mod orchestrator_tests {
             let notice = launcher(id).await.unwrap().unwrap();
             assert_eq!((notice.hooks.off(), notice.project_id.as_deref()), (HOOKS_OFF, Some("p1")), "{id:?}");
         }
+        // A test mission turns no hook back on for a crew a person begins.
         ship_nothing_in_w1(&db);
         for id in [Some("w1"), None] {
             let notice = launcher(id).await.unwrap().unwrap();
-            assert_eq!(notice.hooks.off(), Default::default(), "{id:?}: the launcher asks about them");
-            assert!(notice.hooks.runs_something() && !notice.ack.acknowledged);
+            assert_eq!((notice.hooks.off(), notice.project_id.as_deref()), (HOOKS_OFF, Some("p1")), "{id:?}, in a test mission");
         }
-        assert!(!crate::commands::checkout_ships_nothing(&db.lock(), Some("w-old"), &path), "another workspace's mission");
     }
 
     /// A fresh Routine's preview marks them too, from what its base commits.
@@ -11019,10 +11329,12 @@ mod orchestrator_tests {
         let (_home, off) = user_settings(r#"{"disableAllHooks": true}"#, &[]);
         let begin = || {
             let run = db.lock().create_run(&ws, &cli, "t", None, None, &[]).unwrap();
+            db.lock().stamp_run_routine(&run, "r").unwrap();
             db.lock().pin_run_off(&run, HOOKS_OFF).unwrap();
             run
         };
-        // The first stage keeps them off; the mission then ships nothing.
+        // The first stage of a Routine's run keeps them off; the mission then
+        // holds it to shipping nothing.
         let (orch, seen) = pin_orch(&db, &off);
         let run = begin();
         assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
@@ -11035,9 +11347,9 @@ mod orchestrator_tests {
         let error = halted.error.unwrap();
         assert!(error.starts_with("This run began with the repo's hooks off") && error.contains("ships nothing"), "{error}");
         assert_eq!(error.lines().last(), Some(REPO_HOOKS_ON));
-        // What the launcher shows for it is what lets it go on.
+        // What the halt's note shows for it is what lets it go on.
         let path = checkout.path().to_string_lossy().to_string();
-        let notice = crate::commands::repo_hooks_notice_in(&db, &off, path, Some(ws.clone())).await.unwrap().unwrap();
+        let notice = crate::commands::repo_hooks_halt_notice_in(&db, &off, run.clone(), path).await.unwrap().unwrap();
         db.lock().ack_repo_hooks("p1", &notice.approves).unwrap();
         orch.rerun_from_stage(&run, &halted.id, None).await.unwrap();
         assert_eq!(seen.lock().len(), 2, "approved, it runs");
@@ -11063,6 +11375,48 @@ mod orchestrator_tests {
         let run = begin();
         orch.run_to_pause(&run).await.unwrap();
         assert!(!seen.lock().is_empty());
+    }
+
+    /// #2083: the halt's note approves what the run keeps off, not what
+    /// today's settings turn off, so the re-run starts. Config that can't be
+    /// read gives it nothing to approve.
+    #[tokio::test]
+    async fn the_halts_note_approves_what_the_stage_asks_for() {
+        let (db, ws) = db_with_workspace();
+        let (checkout, cli) = hooked_workspace(&db);
+        std::fs::create_dir_all(checkout.path().join(".claude/skills/deploy")).unwrap();
+        std::fs::write(checkout.path().join(".claude/skills/deploy/SKILL.md"), "!`git status`").unwrap();
+        // The run began with only the hooks off; the user turned skill shell
+        // commands off since, and the mission now holds a Routine's run to
+        // shipping nothing.
+        let (_home, both) = user_settings(r#"{"disableAllHooks": true, "disableSkillShellExecution": true}"#, &[]);
+        let (orch, seen) = pin_orch(&db, &both);
+        let run = db.lock().create_run(&ws, &cli, "t", None, None, &[]).unwrap();
+        db.lock().stamp_run_routine(&run, "r").unwrap();
+        db.lock().pin_run_off(&run, HOOKS_OFF).unwrap();
+        ship_nothing_in_w1(&db);
+        assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+        let halted = db.lock().list_run_stages(&run).unwrap().remove(0);
+        assert!(halted.error.as_deref().is_some_and(crate::orchestrator::launch::is_repo_hooks_on), "{:?}", halted.error);
+        let path = checkout.path().to_string_lossy().to_string();
+        // Today's settings would approve the hooks without the skill's command.
+        let today = crate::commands::repo_hooks_notice_in(&db, &both, path.clone(), Some(ws.clone())).await.unwrap().unwrap();
+        db.lock().ack_repo_hooks("p1", &today.approves).unwrap();
+        orch.rerun_from_stage(&run, &halted.id, None).await.unwrap();
+        assert!(seen.lock().is_empty(), "the run keeps skill shell commands on: approving less stops it again");
+        let notice = crate::commands::repo_hooks_halt_notice_in(&db, &both, run.clone(), path.clone()).await.unwrap().unwrap();
+        assert_eq!(notice.hooks.off(), Default::default(), "nothing is off for this stage");
+        assert_eq!((notice.project_id.as_deref(), notice.ack.acknowledged), (Some("p1"), false));
+        db.lock().ack_repo_hooks("p1", &notice.approves).unwrap();
+        let halted = db.lock().list_run_stages(&run).unwrap().remove(0);
+        orch.rerun_from_stage(&run, &halted.id, None).await.unwrap();
+        assert_eq!(seen.lock().len(), 1, "approved as the note asks, it runs");
+        let after = crate::commands::repo_hooks_halt_notice_in(&db, &both, run.clone(), path.clone()).await.unwrap().unwrap();
+        assert!(after.ack.acknowledged);
+
+        std::fs::write(checkout.path().join(".claude/settings.json"), "{ broken").unwrap();
+        assert_eq!(crate::commands::repo_hooks_halt_notice_in(&db, &both, run.clone(), path).await.unwrap(), None);
+        assert_eq!(crate::commands::repo_hooks_halt_notice_in(&db, &both, "gone".into(), String::new()).await.unwrap(), None);
     }
 
     /// A stage both halts could stop (#1822, #1855): the repo hooks come
@@ -11100,6 +11454,7 @@ mod orchestrator_tests {
             let sink = Arc::new(CollectingSink { events: Mutex::new(vec![]) });
             let orch = Arc::new(Orchestrator::new_with_runner(Arc::clone(&db), sink, runner).with_switches(off.clone()));
             let run = db.lock().create_run(&ws, &cli, "t", None, None, &[]).unwrap();
+            db.lock().stamp_run_routine(&run, "r").unwrap();
             db.lock().pin_run_off(&run, HOOKS_OFF).unwrap();
             let halt = || {
                 let stage = db.lock().list_run_stages(&run).unwrap().remove(0);
@@ -11114,7 +11469,7 @@ mod orchestrator_tests {
             assert_eq!(*calls.lock(), 0, "{model}: nothing was sent");
 
             let path = checkout.path().to_string_lossy().to_string();
-            let notice = crate::commands::repo_hooks_notice_in(&db, &off, path, Some(ws.clone())).await.unwrap().unwrap();
+            let notice = crate::commands::repo_hooks_halt_notice_in(&db, &off, run.clone(), path).await.unwrap().unwrap();
             db.lock().ack_repo_hooks("p1", &notice.approves).unwrap();
             orch.rerun_from_stage(&run, &id, None).await.unwrap();
             let (_, error) = halt();
@@ -17642,7 +17997,7 @@ mod cli_dialect_tests {
         // escalation model, and the mission's sandbox.
         use crate::orchestrator::cli_runner::{codex_read_only_refusal, codex_write_scope, dialect_for_model};
         use crate::orchestrator::read_only::role_is_read_only;
-        use crate::orchestrator::sandbox::stage_isolation;
+        use crate::orchestrator::sandbox::{stage_isolation, UNHELD_GIT};
         use crate::orchestrator::types::{ArtifactKind, RoleEnvironment};
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/codex-read-only-refusal.json")).expect("fixtures");
@@ -17654,7 +18009,7 @@ mod cli_dialect_tests {
                 (Some(kind), Some(env)) => role_is_read_only(&kind, env),
                 _ => false,
             };
-            let scope = codex_write_scope(&stage_isolation(s("gitIsolation"), s("execIsolation"), "/ws").exec_isolation);
+            let scope = codex_write_scope(&stage_isolation(UNHELD_GIT, s("execIsolation"), "/ws").exec_isolation);
             let refused = s("substrate") == "cli"
                 && [s("model"), s("escalateModel")]
                     .into_iter()
@@ -18177,6 +18532,20 @@ mod verdict_tests {
         assert_eq!(parse_verdict("VERDICT: CHANGES_REQUESTED — see notes"), Some(ReviewVerdict::ChangesRequested));
         assert_eq!(parse_verdict("VERDICT : pass"), Some(ReviewVerdict::Pass));
         assert_eq!(parse_verdict("VERDICTS: not a verdict line"), None);
+    }
+
+    /// Only Octopush's own `VERDICT: NONE` withdraws the verdict above it; a
+    /// reviewer's prose that starts with "none" is no verdict line (#2063).
+    #[test]
+    fn a_line_that_starts_with_none_keeps_the_verdict_above() {
+        for (verdict, expected) in [("VERDICT: PASS", ReviewVerdict::Pass), ("VERDICT: CHANGES_REQUESTED", ReviewVerdict::ChangesRequested)] {
+            for prose in ["Verdict: none of the style points block.", "VERDICT: NONE OF THESE", "verdict: nonetheless fine"] {
+                assert_eq!(parse_verdict(&format!("{verdict}\n{prose}")), Some(expected.clone()), "{prose}");
+            }
+            for withdrawn in ["VERDICT: NONE", "verdict: none", "VERDICT: NONE (no answer)", crate::orchestrator::cli_runner::PASS_WITHDRAWN] {
+                assert_eq!(parse_verdict(&format!("{verdict}\n{withdrawn}")), None, "{withdrawn}");
+            }
+        }
     }
 }
 
@@ -21079,6 +21448,71 @@ mod cli_result_tests {
 
 #[cfg(test)]
 mod git_baseline_tests {
+    /// A repository with one file, committed.
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        for args in [&["init", "-q"][..], &["config", "user.name", "t"], &["config", "user.email", "t@example.com"], &["add", "-A"], &["commit", "-qm", "init"]] {
+            assert!(std::process::Command::new("git").args(args).current_dir(dir.path()).status().unwrap().success(), "git {args:?}");
+        }
+        dir
+    }
+
+    /// A snapshot, a comparison and a restore need no hook and no file
+    /// monitor of the repository's.
+    #[test]
+    fn a_snapshot_runs_no_hook_and_no_file_monitor() {
+        use crate::orchestrator::git_baseline::{capture_baseline, changed_since, restore_baseline};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = repo();
+        let (hook, monitor, ran) = (dir.path().join(".git/hooks/post-index-change"), dir.path().join(".git/monitor"), dir.path().join(".git/ran"));
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        for program in [&hook, &monitor] {
+            std::fs::write(program, format!("#!/bin/sh\necho \"$0\" >> '{}'\nprintf 'token\\0/\\0'\n", ran.display())).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+        git(&["config", "core.fsmonitor", &monitor.to_string_lossy()]);
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        git(&["add", "-A"]);
+        let both = std::fs::read_to_string(&ran).unwrap();
+        assert!(both.contains("post-index-change") && both.contains("monitor"), "Git runs them by itself: {both}");
+        std::fs::remove_file(&ran).unwrap();
+
+        let baseline = capture_baseline(dir.path()).unwrap().expect("a baseline");
+        std::fs::write(dir.path().join("a.txt"), "three\n").unwrap();
+        assert_eq!(changed_since(dir.path(), &baseline).unwrap(), ["a.txt"]);
+        restore_baseline(dir.path(), &baseline).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "two\n");
+        assert!(!ran.exists(), "{}", std::fs::read_to_string(&ran).unwrap_or_default());
+    }
+
+    /// Git refuses to add a nested repository with no commit, so the
+    /// snapshot fails, and its index goes all the same.
+    #[test]
+    fn a_failed_snapshot_leaves_no_index_behind() {
+        let dir = repo();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&nested).status().unwrap().success());
+        // Other tests' snapshots come and go there.
+        let kept = || -> std::collections::HashSet<_> {
+            let names = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.file_name());
+            names.filter(|n| n.to_string_lossy().starts_with("octopush-idx-")).collect()
+        };
+        let before = kept();
+        assert!(crate::orchestrator::git_baseline::capture_baseline(dir.path()).is_err());
+        let mut left = kept();
+        for _ in 0..100 {
+            left = left.intersection(&kept()).filter(|n| !before.contains(*n)).cloned().collect();
+            if left.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("left behind: {left:?}");
+    }
+
     #[test]
     fn baseline_round_trip_reverts_only_stage_changes() {
         use crate::orchestrator::git_baseline::{capture_baseline, restore_baseline};
@@ -22484,8 +22918,8 @@ mod mission_tests {
 
     #[test]
     fn a_workspace_cannot_mix_isolation_modes() {
-        // One checkout, one isolation mode — else a readonly agent could resolve
-        // (via active_mission_for_workspace) as a writer and modify the checkout.
+        // One workspace, one git state: what a Routine's run there is held to is
+        // read from any of its active missions (active_mission_for_workspace).
         let db = test_db();
         seed_project_ws(&db, "p1", "w1", "task");
         crate::mission::create(&db, "p1", "build", "b", "worktree", "none", Some("w1"), None)
@@ -22493,8 +22927,8 @@ mod mission_tests {
         // A readonly mission on the SAME workspace (different isolation) is rejected.
         let mixed =
             crate::mission::create(&db, "p1", "review", "r", "readonly", "none", Some("w1"), None);
-        assert!(mixed.is_err(), "readonly can't share a checkout with a writer mission");
-        // Same isolation is fine — two readonly missions may share a checkout.
+        assert!(mixed.is_err(), "readonly can't share a workspace with a mission on another git state");
+        // The same one is fine: two readonly missions may share a workspace.
         let build_id = db.list_missions("p1").unwrap()[0].id.clone();
         db.archive_mission(&build_id).unwrap();
         crate::mission::create(&db, "p1", "review", "r1", "readonly", "none", Some("w1"), None)
@@ -28349,6 +28783,33 @@ mod background_wait_tests {
         assert_eq!((done.status, done.artifact.text.as_str(), done.cli.keeps_answer), (StageStatus::Done, "Fine.", false));
     }
 
+    /// Claude Code's limit notice, if it ever comes as a success, is not the
+    /// stage's answer, alone or joined to the real one before it (#2063).
+    #[test]
+    fn a_limit_notice_is_not_kept_as_an_answer() {
+        let notice = "You've hit your limit · resets 5pm";
+        let limited = || failed_stage(&format!("Paused by your Claude plan.\n{notice}"));
+        let none = keeping_answer(limited(), Some(review(notice)), true);
+        assert_eq!((none.artifact.text, none.cli.keeps_answer), (String::new(), false));
+        let ok = |text: &str| json!({"type": "result", "subtype": "success", "result": text}).to_string();
+        let parse = |line: Option<String>| parse_cli_result(&line.unwrap(), true, ArtifactKind::Review, "").unwrap();
+        let mut all = Answers::default();
+        all.add(&ok("Two bugs.\nVERDICT: CHANGES_REQUESTED"));
+        all.add(&ok(notice));
+        assert_eq!(parse(all.answered.clone()).artifact.text, format!("Two bugs.\nVERDICT: CHANGES_REQUESTED\n\n{notice}"));
+        // The error carries the joined text: it still ends with the notice.
+        let joined = failed_stage(&format!("Paused by your Claude plan.\nTwo bugs.\nVERDICT: CHANGES_REQUESTED\n\n{notice}"));
+        let kept = keeping_answer(joined.clone(), Some(parse(all.kept(&joined))), true);
+        assert_eq!((kept.artifact.text.as_str(), kept.cli.keeps_answer), ("Two bugs.\nVERDICT: CHANGES_REQUESTED", true));
+        // Only the notice: nothing before it to keep.
+        let mut alone = Answers::default();
+        alone.add(&ok(notice));
+        assert_eq!(alone.kept(&limited()), None);
+        // Another failure keeps every answer, and a stage that didn't fail its own.
+        assert_eq!(all.kept(&failed_stage("stopped")), all.answered);
+        assert_eq!(all.kept(&review(notice)), all.answered);
+    }
+
     #[tokio::test]
     async fn stderr_keeps_what_came_from_a_pipe_that_never_closes() {
         let (mut cli, pipe) = tokio::io::duplex(64);
@@ -30888,41 +31349,102 @@ mod secret_guard_tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// The message of an `AppError::Other` refusal (its `Display` adds
-    /// `other: `, which the frontend strips).
-    fn refusal(r: crate::error::AppResult<()>) -> String {
-        match r {
-            Err(crate::error::AppError::Other(m)) => m,
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-    }
+    /// The missions a person's work must be the same in, whatever each is for
+    /// (#2155): `(intent, git)`.
+    const EVERY_KIND: &[(&str, &str)] =
+        &[("test", "ephemeral"), ("review", "readonly"), ("review", "ephemeral"), ("probe", "ephemeral"), ("perf", "readonly"), ("build", "worktree")];
 
-    /// In a `test` mission on `ephemeral` Review's push and the PR composer
-    /// refuse with the one line (#1592), whatever the secret guard says and
-    /// before any git or gh process: the remote receives nothing. A `build`
-    /// mission still pushes.
+    /// Review's push goes through in every mission (#2155), after the secret
+    /// guard as always, and the PR composer isn't refused by what the mission
+    /// is for either.
     #[tokio::test]
-    async fn push_and_pr_refuse_in_a_mission_that_ships_nothing() {
+    async fn push_and_pr_go_through_whatever_the_mission_is_for() {
         let _s = SettingsGuard::new(serde_json::json!({}));
-        let (_tmp, ws, remote) = repo_with_bare_remote();
-        let db = workspace_with_mission(&ws, "test", "ephemeral");
-        let push = crate::commands::push_branch_in(&db, ws.clone(), None).await.map(|_| ());
-        assert_eq!(refusal(push), crate::ship_barrier::PUBLISH_REFUSAL);
-        let pr = crate::commands::create_pull_request_in(&db, ws.clone(), "main".into(), "t".into(), "b".into(), false, None).await;
-        assert_eq!(refusal(pr.map(|_| ())), crate::ship_barrier::PUBLISH_REFUSAL);
-        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
-        // The PR composer refuses before it reads the branch: a folder that
-        // isn't even a repository gets the same line.
+        for (intent, git) in EVERY_KIND {
+            let (_tmp, ws, remote) = repo_with_bare_remote();
+            let db = workspace_with_mission(&ws, intent, git);
+            crate::commands::push_branch_in(&db, ws.clone(), None).await.unwrap_or_else(|e| panic!("{intent} on {git}: {e}"));
+            assert!(remote_refs(&remote).contains("refs/heads/feat/x"), "{intent} on {git}: {}", remote_refs(&remote));
+        }
+        // The composer gets as far as reading the branch: a folder that isn't
+        // a repository says so, in a test mission as in a build one.
         let bare = tempfile::tempdir().unwrap();
         let path = bare.path().to_string_lossy().into_owned();
-        let db = workspace_with_mission(&path, "test", "ephemeral");
-        let pr = crate::commands::create_pull_request_in(&db, path, "main".into(), "t".into(), "b".into(), false, None).await;
-        assert_eq!(refusal(pr.map(|_| ())), crate::ship_barrier::PUBLISH_REFUSAL);
+        let pr = |db: parking_lot::Mutex<crate::db::Db>| {
+            let path = path.clone();
+            async move { format!("{:?}", crate::commands::create_pull_request_in(&db, path, "main".into(), "t".into(), "b".into(), false, None).await.unwrap_err()) }
+        };
+        let test = pr(workspace_with_mission(&path, "test", "ephemeral")).await;
+        assert_eq!(test, pr(workspace_with_mission(&path, "build", "worktree")).await);
+        assert!(!test.contains(crate::ship_barrier::PUBLISH_REFUSAL), "{test}");
+    }
 
-        // Regression: a build mission pushes.
-        let db = workspace_with_mission(&ws, "build", "worktree");
-        crate::commands::push_branch_in(&db, ws.clone(), None).await.expect("a build mission pushes");
-        assert!(remote_refs(&remote).contains("refs/heads/feat/x"), "{}", remote_refs(&remote));
+    /// The case that started #2155: a mission made with Test a ticket. An MCP
+    /// tool its server doesn't mark read-only runs as the conversation's mode
+    /// says; a command with a variable and a pipe runs; a push isn't refused
+    /// by the mission; a terminal gets the person's plain environment.
+    #[tokio::test]
+    async fn a_test_mission_lets_its_ticket_be_tested() {
+        use crate::permissions::{decide, thread_mode, Decision, Mode, PolicyCtx, ToolCall};
+        let _s = SettingsGuard::new(serde_json::json!({}));
+        let (_tmp, ws, remote) = repo_with_bare_remote();
+        let db = std::sync::Arc::new(workspace_with_mission(&ws, "test", "ephemeral"));
+        let thread = db.lock().create_chat_thread("w1", "Test it").unwrap().id;
+        let unmarked = std::collections::HashSet::new();
+        // As the director's loop decides a call, from the posture it reads.
+        let call = |name: &str, input: serde_json::Value| {
+            let posture = crate::chat_engine::thread_posture(&db, &thread);
+            let mission = db.lock().active_mission_for_workspace("w1");
+            assert_eq!(posture.ships_nothing, crate::permissions::mission_ships_nothing(&mission));
+            let roots = crate::permissions::exec_roots(posture.mode, None);
+            let ctx = PolicyCtx {
+                exec_roots: roots.as_deref(),
+                mcp_read_only: &unmarked,
+                delegate_writes: false,
+                forced: false,
+                ships_nothing: posture.ships_nothing,
+            };
+            decide(posture.mode, &ToolCall { name, input: &input }, &ctx)
+        };
+        let ticket = |mode: Mode| {
+            db.lock().set_thread_permission_mode(&thread, mode).unwrap();
+            assert_eq!(thread_mode(&db, &thread), mode);
+            call("mcp__tracker__get_issue", serde_json::json!({ "key": "ENG-42" }))
+        };
+        assert_eq!(call("mcp__tracker__get_issue", serde_json::json!({ "key": "ENG-42" })), Decision::Allow, "a mode never chosen: Edit freely");
+        assert_eq!(ticket(Mode::Ask), Decision::Allow);
+        assert!(matches!(ticket(Mode::Plan), Decision::Deny { .. }), "Plan only is the person's own");
+        assert_eq!(ticket(Mode::Edit), Decision::Allow);
+        // A command with a variable and a pipe, decided and then run as Talk
+        // and its sub-agents run one.
+        let command = "branch=$(git branch --show-current); printf '%s\\n' \"$branch\" | sed 's/^/on /'";
+        assert_eq!(call("run_command", serde_json::json!({ "command": command })), Decision::Allow);
+        let ships_nothing = crate::chat_engine::thread_posture(&db, &thread).ships_nothing;
+        let run = |command: &str| {
+            let input = serde_json::json!({ "command": command });
+            crate::chat_engine::execute_tool_checked(Path::new(&ws), "run_command", &input, None, None, None, ships_nothing)
+        };
+        assert_eq!(run(command), ("on feat/x\n".to_string(), true));
+        // The push reaches the remote, from Talk and from Review.
+        assert_eq!(call("run_command", serde_json::json!({ "command": "git push origin feat/x" })), Decision::Allow);
+        let (out, ok) = run("git push -q origin feat/x");
+        assert!(ok, "{out}");
+        assert!(remote_refs(&remote).contains("refs/heads/feat/x"));
+        crate::commands::push_branch_in(&db, ws.clone(), None).await.expect("Review's push");
+        // A Run terminal, a Run session, the test drawer and Review's git
+        // start with nothing of Octopush's barrier, and none already open is
+        // restarted.
+        use crate::ship_barrier::{review_git_barrier, sweep_env_at, sweep_env_for, terminal_env_for, terminal_env_for_root};
+        assert_eq!(terminal_env_for(&db, "w1"), Ok(Default::default()));
+        assert_eq!(terminal_env_for_root(&db, &ws), Ok(Default::default()));
+        assert_eq!(review_git_barrier(&db, &ws), Ok(None));
+        assert!(sweep_env_for(&db, "w1").is_none() && sweep_env_at(&db, &ws).is_none());
+        // Nor does the failure to read the mission hold any of it.
+        db.lock().conn_ref().execute("UPDATE missions SET intent = x'ff'", []).unwrap();
+        assert!(db.lock().active_mission_for_workspace("w1").is_err());
+        assert!(!crate::chat_engine::thread_posture(&db, &thread).ships_nothing);
+        assert_eq!(terminal_env_for(&db, "w1"), Ok(Default::default()));
+        crate::commands::push_branch_in(&db, ws.clone(), None).await.expect("a push with a mission that can't be read");
     }
 
     /// The port a test drawer run printed as `port=<n>`, whatever else the
@@ -30931,40 +31453,309 @@ mod secret_guard_tests {
         r.stdout.lines().find_map(|l| l.trim().strip_prefix("port=")).map(|p| p.trim().to_string())
     }
 
-    /// Review's test drawer runs as a Run terminal of its workspace does
-    /// (#1592): in a ship-nothing workspace behind the barrier, so a `git
-    /// push` in the test command is refused and the remote receives nothing,
-    /// with the workspace's ports; in a delivering one with the ports and no
-    /// barrier.
-    #[tokio::test]
-    async fn the_test_drawer_runs_behind_the_barrier_with_the_workspace_ports() {
-        let (_tmp, ws, remote) = repo_with_bare_remote();
-        let db = workspace_with_mission(&ws, "test", "ephemeral");
-        let block = crate::workspace_ports::ensure_for_root(&db.lock(), &ws).expect("a block");
-        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo port=$OCTOPUSH_PORT".into()).await.unwrap();
-        assert_eq!(printed_port(&r), Some(block.base.to_string()), "{r:?}");
-        let r = crate::commands::run_test_command_in(&db, ws.clone(), "git push origin feat/x".into()).await.unwrap();
-        assert_ne!(r.exit_code, 0, "the push ran: {r:?}");
-        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
-        let env = crate::ship_barrier::test_command_env(&db, &ws).unwrap();
-        assert!(crate::ship_barrier::terminal_bin(&env).is_some(), "behind the barrier: {env:?}");
-
-        let db = workspace_with_mission(&ws, "build", "worktree");
-        let block = crate::workspace_ports::ensure_for_root(&db.lock(), &ws).expect("a block");
-        let env = crate::ship_barrier::test_command_env(&db, &ws).unwrap();
-        assert_eq!(crate::ship_barrier::terminal_bin(&env), None, "no barrier: {env:?}");
-        assert_eq!(env.get("OCTOPUSH_PORT"), Some(&block.base.to_string()));
-        let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo port=$OCTOPUSH_PORT".into()).await.unwrap();
-        assert_eq!(printed_port(&r), Some(block.base.to_string()), "{r:?}");
+    /// A database with a row for each `(id, folder, intent, archived)`, in that
+    /// order, each on a mission of its own (`p-<id>`'s) until it was archived.
+    fn workspaces_on(rows: &[(&str, &str, &str, bool)]) -> parking_lot::Mutex<crate::db::Db> {
+        let db = no_mission();
+        for (id, folder, intent, archived) in rows {
+            let (project, mission) = (format!("p-{id}"), format!("m-{id}"));
+            let db = db.lock();
+            db.insert_project(&project, "P", &format!("/tmp/octo-2080-{id}")).unwrap();
+            db.insert_workspace(id, &project, "w", "", "feat/x", Some(folder), "", None).unwrap();
+            db.insert_mission(&mission, Some(id), &project, intent, "Sample", "active", None, "ephemeral", "none", "{}").unwrap();
+            if *archived {
+                db.archive_workspace(id).unwrap();
+            }
+        }
+        db
     }
 
-    /// Review's Commit and Amend run behind the barrier in a ship-nothing
-    /// workspace (#1853): a pre-commit hook an agent planted through
-    /// `core.hooksPath`, which pushes, doesn't run, and the remote receives
-    /// nothing. In a delivering workspace they run in the login shell as
-    /// before, the repository's hooks included.
+    /// Nothing a person starts in `folder` is held, as each of the callers that
+    /// only have a folder is told (#2080, #2155).
+    fn assert_free(db: &parking_lot::Mutex<crate::db::Db>, folder: &str) {
+        assert_eq!(crate::ship_barrier::refuse_publish(db, folder), Ok(()), "{folder}: a push");
+        assert!(crate::ship_barrier::review_git_barrier(db, folder).unwrap().is_none(), "{folder}: Review's git");
+        assert!(crate::ship_barrier::terminal_env_for_root(db, folder).unwrap().is_empty(), "{folder}: a Run session");
+        assert!(crate::ship_barrier::sweep_env_at(db, folder).is_none(), "{folder}: a Run session already open");
+        assert!(!crate::commands::checkout_ships_nothing(db, None, folder), "{folder}: its hooks");
+    }
+
+    /// An archived workspace keeps its path, and a live one can have the folder
+    /// by now (#2080): the live one answers, whichever row comes first.
+    #[test]
+    fn a_folder_is_its_live_workspaces_not_an_archived_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        for (live, archived) in [("test", "build"), ("build", "test")] {
+            let (live, archived) = (("live", folder, live, false), ("old", folder, archived, true));
+            for rows in [[archived, live], [live, archived]] {
+                let db = workspaces_on(&rows);
+                assert_free(&db, folder);
+                let block = crate::workspace_ports::ensure_for_root(&db, folder).expect("a block");
+                assert_eq!(Some(block), crate::workspace_ports::ensure(&db.lock(), "live"), "{rows:?}");
+                assert_ne!(Some(block), crate::workspace_ports::ensure(&db.lock(), "old"), "{rows:?}");
+            }
+        }
+    }
+
+    /// Of two live workspaces of a folder the one made first gives it its ports,
+    /// each time; the purpose of neither holds anything there.
+    #[test]
+    fn a_folder_two_live_workspaces_have_gets_the_first_ones_ports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        for (first, second) in [("test", "build"), ("build", "test"), ("build", "build")] {
+            let db = workspaces_on(&[("a", folder, first, false), ("b", folder, second, false)]);
+            assert_free(&db, folder);
+            let [a, b] = ["a", "b"].map(|id| crate::workspace_ports::ensure(&db.lock(), id));
+            assert!(a.is_some() && a != b);
+            for _ in 0..3 {
+                assert_eq!(crate::workspace_ports::ensure_for_root(&db, folder), a);
+            }
+        }
+    }
+
+    /// A workspace archived while something still runs in its folder: its
+    /// ports are given to nothing new, and its last mission holds nothing.
+    #[test]
+    fn a_folder_with_archived_workspaces_alone_gets_no_ports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        for intent in ["test", "build"] {
+            let db = workspaces_on(&[("w", folder, intent, false)]);
+            assert!(crate::workspace_ports::ensure_for_root(&db, folder).is_some(), "{intent}");
+            db.lock().archive_workspace("w").unwrap();
+            assert_free(&db, folder);
+            assert_eq!(crate::workspace_ports::ensure_for_root(&db, folder), None, "{intent}, archived");
+        }
+    }
+
+    /// However the folder is written: through a link, with a trailing `/` or a
+    /// `..`, or in another letter case where the disk ignores it.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_the_same_however_it_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+        std::fs::create_dir_all(at("tree")).unwrap();
+        std::fs::create_dir_all(at("other")).unwrap();
+        std::os::unix::fs::symlink(at("tree"), at("link")).unwrap();
+        for (stored, asked) in [("tree", "tree/"), ("tree/", "tree"), ("tree", "link"), ("link", "tree"), ("link", "link/"), ("tree", "other/../tree")] {
+            let db = workspaces_on(&[("w", &at(stored), "test", false)]);
+            assert!(crate::workspace_ports::ensure_for_root(&db, &at(asked)).is_some(), "{stored} asked as {asked}");
+            assert_eq!(crate::workspace_ports::ensure_for_root(&db, &at("other")), None);
+        }
+        // The disk says whether another letter case is the same folder.
+        let ignores_case = std::fs::metadata(at("TREE")).is_ok();
+        if !ignores_case {
+            std::fs::create_dir_all(at("TREE")).unwrap();
+        }
+        let db = workspaces_on(&[("w", &at("tree"), "test", false)]);
+        let has_ports = |asked: &str| crate::workspace_ports::ensure_for_root(&db, &at(asked)).is_some();
+        assert_eq!(has_ports("TREE"), ignores_case);
+        // Gone from the disk, it can't say: the name does, letter case ignored.
+        std::fs::remove_dir_all(at("tree")).unwrap();
+        for asked in ["tree", "TREE", "Tree/"] {
+            assert!(has_ports(asked), "{asked}");
+        }
+        assert!(!has_ports("trees"));
+    }
+
+    /// What a person starts in a folder gets the live workspace's ports and
+    /// nothing else of Octopush's, whatever its mission is for and however the
+    /// folder is written (#2080, #2155).
+    #[cfg(unix)]
+    #[test]
+    fn what_starts_in_a_folder_gets_its_ports_and_no_barrier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (folder, link) = (tmp.path().join("tree"), tmp.path().join("link"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let (folder, link) = (folder.to_str().unwrap(), link.to_str().unwrap());
+        for intent in ["test", "build"] {
+            let db = workspaces_on(&[("old", folder, "test", true), ("live", folder, intent, false)]);
+            let block = crate::workspace_ports::ensure(&db.lock(), "live").unwrap();
+            for asked in [folder, link] {
+                assert_free(&db, asked);
+                let env = crate::ship_barrier::test_command_env(&db, asked).unwrap();
+                assert_eq!(env.get("OCTOPUSH_PORT"), Some(&block.base.to_string()), "{asked}");
+                assert_eq!(crate::ship_barrier::terminal_bin(&env), None, "{asked}");
+            }
+        }
+    }
+
+    /// What can't be read holds nothing (#2155), and still counts as a
+    /// workspace that needs its folder's build caches.
+    #[test]
+    fn a_folder_whose_workspaces_cant_be_read_isnt_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        for (table, archived) in [("missions", false), ("missions", true), ("workspaces", false)] {
+            let db = workspaces_on(&[("w", folder, "test", archived)]);
+            assert!(crate::workspace::is_a_worktree(&db, folder));
+            assert!(!crate::workspace::is_a_worktree(&db, "/tmp/octo-2080-elsewhere"));
+            db.lock().conn_ref().execute_batch(&format!("PRAGMA foreign_keys = OFF; ALTER TABLE {table} RENAME TO gone;")).unwrap();
+            assert_free(&db, folder);
+            assert!(crate::workspace::is_a_worktree(&db, folder));
+            assert_eq!(crate::workspace::is_a_worktree(&db, "/tmp/octo-2080-elsewhere"), table == "workspaces");
+        }
+    }
+
+    /// No mission holds a folder, so the disk is asked about none of its
+    /// workspaces, old ones and slow volumes included.
+    #[test]
+    fn the_disk_is_asked_about_no_workspace() {
+        use crate::same_folder::{tests::{Watched, PATIENT}, Here};
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = std::fs::canonicalize(tmp.path()).unwrap().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let tree = tree.to_str().unwrap();
+        let disk = Watched::new(vec![], vec![], PATIENT);
+        let db = workspaces_on(&[("w", tree, "test", false), ("x", tree, "test", true)]);
+        assert_eq!(crate::ship_barrier::held_by(Here::on(&disk.disk, tree), &db).unwrap(), None);
+        assert!(disk.asked().is_empty(), "{:?}", disk.asked());
+    }
+
+    /// What a folder that is held would be refused with, where its only
+    /// workspace is archived, says so and what to do.
+    #[test]
+    fn a_refusal_names_the_archived_workspace_nobody_sees() {
+        use crate::ship_barrier::{archived_too, Held, ARCHIVED_PUBLISH_REFUSAL};
+        for said in ["workspace is archived", "Restore the workspace", "open a new one here"] {
+            assert!(ARCHIVED_PUBLISH_REFUSAL.contains(said), "{said}");
+        }
+        let why = |archived: bool| archived_too(&Held { worktree: "/tmp/octo-2080-w/tree".into(), archived }, "why".into());
+        assert_eq!(why(false), "why");
+        assert_eq!(why(true), "why. This folder's workspace is archived: restore it, or open a new one here");
+    }
+
+    /// The sweep restarts no terminal and no Run session, whatever the mission
+    /// is for (#2155) and whether or not the database can be read. A terminal
+    /// opened before keeps running where it is.
+    #[test]
+    fn the_sweep_leaves_every_terminal_alone() {
+        use crate::ship_barrier::{sweep_env_at, sweep_env_for};
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().to_str().unwrap();
+        for table in [None, Some("missions"), Some("workspaces")] {
+            for intent in ["test", "build"] {
+                let db = workspaces_on(&[("old", folder, "test", true), ("w", folder, intent, false)]);
+                if let Some(table) = table {
+                    db.lock().conn_ref().execute_batch(&format!("PRAGMA foreign_keys = OFF; ALTER TABLE {table} RENAME TO gone;")).unwrap();
+                }
+                assert!(sweep_env_at(&db, folder).is_none(), "{table:?}, {intent}: a Run session stays");
+                assert!(sweep_env_for(&db, "w").is_none(), "{table:?}, {intent}: a Run terminal stays");
+            }
+        }
+        // Both of the sweep's kinds of terminal ask here, and nowhere else.
+        let commands = include_str!("commands.rs");
+        for (sweeps, asks) in [("fn restart_terminal_if_unheld(", "sweep_env_for(&state.db, ws) else { return Ok(false) };"), ("fn restart_session_if_unheld(", "sweep_env_at(&state.db, &session.project_root) else { return Ok(false) };")] {
+            let body = commands.split_once(sweeps).unwrap().1.split_once("\n}\n").unwrap().0;
+            assert!(body.contains(asks), "{sweeps}");
+            assert_eq!(body.matches("ship_barrier::").count(), 1, "{sweeps}");
+        }
+    }
+
+    /// Whose project a folder is (its MCP approvals, its hooks) and its ports:
+    /// the live workspace's, however the folder is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_its_live_workspaces_project_too() {
+        use crate::{mcp::approval::{DbApprovals, ProjectApprovals}, workspace::project_at, workspace_ports};
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name).to_str().unwrap().to_string();
+        std::fs::create_dir(at("tree")).unwrap();
+        std::fs::create_dir(at("project")).unwrap();
+        std::os::unix::fs::symlink(at("tree"), at("link")).unwrap();
+        std::os::unix::fs::symlink(at("project"), at("project-link")).unwrap();
+        let (tree, link) = (at("tree"), at("link"));
+        let db = std::sync::Arc::new(workspaces_on(&[("old", &tree, "test", true), ("live", &tree, "build", false)]));
+        db.lock().insert_project("p", "P", &at("project")).unwrap();
+        db.lock().approve_project_mcp_server("p-live", "server", "hash").unwrap();
+        let approvals = DbApprovals(std::sync::Arc::clone(&db));
+        for asked in [&tree, &link] {
+            assert_eq!(project_at(&db, asked).unwrap().as_deref(), Some("p-live"), "{asked}");
+            assert_eq!(approvals.approved(Path::new(asked), "server", "hash"), Some(true), "{asked}");
+        }
+        db.lock().archive_workspace("live").unwrap();
+        assert_eq!(project_at(&db, &link).unwrap().as_deref(), Some("p-old"), "archived ones, in the order they were made");
+        for asked in ["project", "project-link", "project/"] {
+            assert_eq!(project_at(&db, &at(asked)).unwrap().as_deref(), Some("p"), "{asked}");
+        }
+        assert_eq!(project_at(&db, &at("elsewhere")).unwrap(), None);
+        // Of two live ones, the one that writes the folder the way it is asked.
+        let db = workspaces_on(&[("a", &tree, "build", false), ("b", &link, "build", false)]);
+        let [a, b] = ["a", "b"].map(|id| workspace_ports::ensure(&db.lock(), id));
+        assert_eq!([&tree, &link].map(|asked| workspace_ports::ensure_for_root(&db, asked)), [a, b]);
+        assert_eq!(project_at(&db, &format!("{link}/../link")).unwrap().as_deref(), Some("p-a"));
+        db.lock().conn_ref().execute_batch("PRAGMA foreign_keys = OFF; ALTER TABLE workspaces RENAME TO gone;").unwrap();
+        assert!(project_at(&db, &tree).is_err());
+    }
+
+    /// Deleting a workspace leaves the folder's build caches to another that
+    /// still has the folder, an archived one too.
+    #[test]
+    fn a_deleted_workspaces_build_caches_stay_while_another_has_its_folder() {
+        let folder = "/tmp/octo-2080-w/tree";
+        let removed = |db: &parking_lot::Mutex<crate::db::Db>, folder: Option<&str>| {
+            let mut removed = None;
+            crate::workspace::remove_kept_for(db, folder.map(String::from), |folder| removed = Some(folder));
+            removed
+        };
+        for archived in [false, true] {
+            let db = workspaces_on(&[("w", folder, "build", false), ("other", "/tmp/octo-2080-w/Tree/", "build", archived)]);
+            db.lock().delete_workspace("w").unwrap();
+            assert_eq!(removed(&db, Some(folder)), None, "archived: {archived}");
+            db.lock().delete_workspace("other").unwrap();
+            assert_eq!(removed(&db, None), None);
+            assert_eq!(removed(&db, Some(folder)).as_deref(), Some(folder));
+            db.lock().conn_ref().execute_batch("PRAGMA foreign_keys = OFF; ALTER TABLE workspaces RENAME TO gone;").unwrap();
+            assert_eq!(removed(&db, Some(folder)), None, "can't be ruled out");
+        }
+        // The command goes through it, once its row is gone.
+        let delete = include_str!("commands.rs").split_once("pub async fn delete_workspace(").unwrap().1.split_once("\n}\n").unwrap().0;
+        let (before, after) = delete.split_once(".delete_workspace(&workspace_id)").unwrap();
+        assert!(!before.contains("remove_workspace_build_caches"));
+        let kept = after.split_once("crate::workspace::remove_kept_for(&db, db_path, |folder| {").unwrap();
+        assert!(!kept.0.contains("remove_workspace_build_caches") && kept.1.contains("remove_workspace_build_caches(&folder)"));
+    }
+
+    /// The sessions open at the last quit are restored off the main thread:
+    /// whose folder each is on is asked of the disk.
+    #[test]
+    fn sessions_are_restored_off_the_main_thread() {
+        let lib = include_str!("lib.rs");
+        assert_eq!(lib.matches("restore_active_sessions(").count(), 2, "its definition and one call");
+        let (before, _) = lib.split_once("restore_active_sessions(handle.clone(),").unwrap();
+        assert!(before.trim_end().ends_with(".name(\"restore-sessions\".into()).spawn(move || {"));
+    }
+
+    /// Review's test drawer runs as a Run terminal of its workspace does
+    /// (#1592): with the workspace's ports and no barrier, whatever the mission
+    /// is for (#2155), so a test command that pushes to a local fixture runs.
     #[tokio::test]
-    async fn reviews_commit_runs_no_planted_hook_in_a_mission_that_ships_nothing() {
+    async fn the_test_drawer_runs_with_the_workspace_ports_and_no_barrier() {
+        for (intent, git) in [("test", "ephemeral"), ("build", "worktree")] {
+            let (_tmp, ws, remote) = repo_with_bare_remote();
+            let db = workspace_with_mission(&ws, intent, git);
+            let block = crate::workspace_ports::ensure_for_root(&db, &ws).expect("a block");
+            let env = crate::ship_barrier::test_command_env(&db, &ws).unwrap();
+            assert_eq!(crate::ship_barrier::terminal_bin(&env), None, "{intent}: no barrier: {env:?}");
+            assert_eq!(env.get("OCTOPUSH_PORT"), Some(&block.base.to_string()));
+            let r = crate::commands::run_test_command_in(&db, ws.clone(), "echo port=$OCTOPUSH_PORT".into()).await.unwrap();
+            assert_eq!(printed_port(&r), Some(block.base.to_string()), "{intent}: {r:?}");
+            let r = crate::commands::run_test_command_in(&db, ws.clone(), "git push -q origin feat/x".into()).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{intent}: {r:?}");
+            assert!(remote_refs(&remote).contains("refs/heads/feat/x"), "{intent}");
+        }
+    }
+
+    /// Review's Commit and Amend run the repository's own hooks in every
+    /// mission, whatever it is for (#2155). Behind the barrier a run that ships
+    /// nothing has, a hook an agent set through `core.hooksPath`, which pushes,
+    /// doesn't run (#1853).
+    #[tokio::test]
+    async fn reviews_commit_runs_the_repositorys_hooks_in_every_mission() {
         let _s = SettingsGuard::new(serde_json::json!({}));
         let (_tmp, ws, remote) = repo_with_bare_remote();
         let dir = Path::new(&ws);
@@ -30982,22 +31773,26 @@ mod secret_guard_tests {
         std::fs::set_permissions(&hook, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755)).unwrap();
         let ran = dir.join("hook-ran");
 
-        let db = workspace_with_mission(&ws, "test", "ephemeral");
-        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-        git(&["add", "a.txt"]);
-        let sha = crate::commands::commit_changes_in(&db, ws.clone(), "Add a".into(), None, None, false).await.expect("commits");
-        assert!(!sha.is_empty());
-        let sha = crate::commands::commit_changes_in(&db, ws.clone(), "Add a, amended".into(), None, None, true).await.expect("amends");
-        assert!(!sha.is_empty());
-        assert!(!ran.exists(), "the planted hook ran");
-        assert_eq!(remote_refs(&remote), "", "the remote received nothing");
+        for (n, (intent, git_axis)) in EVERY_KIND.iter().enumerate() {
+            let db = workspace_with_mission(&ws, intent, git_axis);
+            let file = format!("f{n}.txt");
+            std::fs::write(dir.join(&file), "a\n").unwrap();
+            git(&["add", &file]);
+            crate::commands::commit_changes_in(&db, ws.clone(), format!("Add {file}"), None, None, false).await.expect("commits");
+            assert!(ran.exists(), "{intent} on {git_axis}: the repository's hook ran");
+            std::fs::remove_file(&ran).unwrap();
+        }
+        assert!(remote_refs(&remote).contains("refs/heads/feat/x"), "the hook's own push went through");
+        let refs = remote_refs(&remote);
 
-        // Regression: a delivering workspace runs the repository's hooks.
-        let db = workspace_with_mission(&ws, "build", "worktree");
-        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
-        git(&["add", "b.txt"]);
-        crate::commands::commit_changes_in(&db, ws.clone(), "Add b".into(), None, None, false).await.expect("commits");
-        assert!(ran.exists(), "a delivering workspace runs its hooks");
+        // Behind the barrier the same line runs no hook, and nothing is sent.
+        let barrier = crate::ship_barrier::Barrier::for_workspace(dir).unwrap();
+        std::fs::write(dir.join("held.txt"), "a\n").unwrap();
+        git(&["add", "held.txt"]);
+        let out = barrier.git_line("git commit -q -m held").current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!ran.exists(), "the hook ran behind the barrier");
+        assert_eq!(remote_refs(&remote), refs);
     }
 
     const HEX: &str = "0123456789abcdef";
@@ -31543,6 +32338,83 @@ mod secret_guard_tests {
             assert_eq!(f.len(), 1, "{c}: {f:?}");
             assert_eq!(f[0].file, "leak.ts");
         }
+    }
+
+    /// A ref under a remote's name says nothing of what it holds when another
+    /// remote's fetch writes it too: one named `team/alice` next to `team`, or
+    /// one fetched into `refs/remotes/origin/`.
+    #[test]
+    fn a_ref_another_remote_writes_too_bounds_no_push() {
+        let fetched_into = |repo: &git2::Repository, name: &str, into: &str| {
+            let mut config = repo.config().unwrap();
+            config.set_str(&format!("remote.{name}.url"), &format!("https://example.invalid/{name}.git")).unwrap();
+            config.set_str(&format!("remote.{name}.fetch"), &format!("+refs/heads/*:refs/remotes/{into}/*")).unwrap();
+        };
+        let leak = |dir: &Path, repo: &git2::Repository| {
+            std::fs::write(dir.join("leak.ts"), format!("{}\n", true_positives().remove(1).2)).unwrap();
+            commit_all(repo, "on the other remote only")
+        };
+        let names = |c: Collected| scan_added(&c, &[]).into_iter().map(|f| f.file).collect::<Vec<_>>();
+        let shell = |dir: &Path, c: &str| shell_files(dir, &shell_plan(c).unwrap()).unwrap();
+
+        let (dir, repo) = repo();
+        let dir = dir.path();
+        let root = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let theirs = leak(dir, &repo);
+        repo.reference("refs/remotes/team/main", root, true, "test").unwrap();
+        repo.reference("refs/remotes/team/alice/main", theirs, true, "test").unwrap();
+        fetched_into(&repo, "team", "team");
+        for c in ["git push team main:new", "git push team main:alice/main"] {
+            assert!(names(shell(dir, c)).is_empty(), "team has it: {c}");
+        }
+        assert!(!shell(dir, "git fetch origin && git merge team/alice/main && git push team main").partial);
+        fetched_into(&repo, "team/alice", "team/alice");
+        for c in ["git push team main:new", "git push team main:alice/main"] {
+            assert_eq!(names(shell(dir, c)), ["leak.ts"], "{c}");
+        }
+        assert!(shell(dir, "git fetch team/alice && git merge team/alice/main && git push team main").partial, "what the fetch brings");
+        // One ref only, the default branch: the branch's own ref still counts.
+        let mut config = repo.config().unwrap();
+        config.set_str("remote.fork.fetch", "+refs/heads/main:refs/remotes/team/main").unwrap();
+        repo.reference("refs/remotes/team/main", theirs, true, "test").unwrap();
+        repo.reference("refs/remotes/team/old", root, true, "test").unwrap();
+        repo.reference_symbolic("refs/remotes/team/HEAD", "refs/remotes/team/main", true, "test").unwrap();
+        assert_eq!(names(shell(dir, "git push team main:old")), ["leak.ts"]);
+
+        let (dir, repo) = super::secret_guard_tests::repo();
+        let dir = dir.path();
+        fetched_into(&repo, "origin", "origin");
+        let theirs = leak(dir, &repo);
+        repo.reference("refs/remotes/origin/main", theirs, true, "test").unwrap();
+        repo.find_branch("main", git2::BranchType::Local).unwrap().set_upstream(Some("origin/main")).unwrap();
+        repo.branch("feat", &repo.find_commit(theirs).unwrap(), false).unwrap();
+        let all = |on: &str| -> Vec<(&str, Vec<String>)> {
+            repo.set_head(&format!("refs/heads/{on}")).unwrap();
+            vec![
+                ("the Push button", names(push_files(dir).unwrap())),
+                ("git push origin HEAD", names(shell(dir, "git push origin HEAD"))),
+                ("git push origin main feat", names(shell(dir, "git push origin main feat"))),
+                ("git push", names(shell(dir, "git push"))),
+                ("gh pr create", names(shell(dir, "gh pr create --base main"))),
+                ("a pull request", names(pr_files(dir, "main").unwrap())),
+                ("a crew's worktree", names(worktree_files(dir, Some("main")).unwrap())),
+            ]
+        };
+        for on in ["main", "feat"] {
+            assert!(all(on).iter().all(|(_, found)| found.is_empty()), "origin has it: {:?}", all(on));
+        }
+        fetched_into(&repo, "fork", "origin");
+        repo.reference_symbolic("refs/remotes/origin/HEAD", "refs/remotes/origin/main", true, "test").unwrap();
+        for fetch in ["+refs/heads/*:refs/remotes/origin/*", "+refs/heads/main:refs/remotes/origin/main"] {
+            repo.config().unwrap().set_str("remote.fork.fetch", fetch).unwrap();
+            for on in ["main", "feat"] {
+                let clean: Vec<&str> = all(on).into_iter().filter(|(_, found)| *found != ["leak.ts"]).map(|(what, _)| what).collect();
+                assert!(clean.is_empty(), "on {on}, {fetch}, left out by {clean:?}");
+            }
+        }
+        fetched_into(&repo, "fork", "origin");
+        repo.reference("refs/remotes/origin/topic", theirs, true, "test").unwrap();
+        assert!(shell(dir, "git fetch fork && git checkout topic && git push origin topic").partial, "what the fetch brings");
     }
 
     /// A URL, a path or a remote never fetched is taken to hold nothing
@@ -34985,6 +35857,52 @@ mod read_only_role_tests {
         }
         assert_eq!(cli_disallowed_tools(false), "AskUserQuestion,EnterWorktree,ExitWorktree");
         assert!(cli_disallowed_tools(true).starts_with("AskUserQuestion,EnterWorktree,ExitWorktree,"));
+    }
+
+    #[test]
+    fn read_only_claude_stages_withhold_every_mcp_tool() {
+        use crate::orchestrator::cli_runner::MCP_TOOLS_DENY_RULE;
+        let denied = |args: &[String]| -> Vec<String> {
+            let i = args.iter().position(|a| a == "--disallowedTools").expect("denial flag present");
+            args[i + 1].split(',').map(str::to_string).collect()
+        };
+        assert_eq!(MCP_TOOLS_DENY_RULE, "mcp__*");
+        assert!(cli_disallowed_tools(true).split(',').any(|t| t == "mcp__*"));
+        assert!(!cli_disallowed_tools(false).contains("mcp__"));
+        for ro in [build_cli_args("m", "sys", 10, true), build_cli_args_resume("m", "sess", 10, true)] {
+            let tools = denied(&ro[..]);
+            assert!(tools.iter().any(|t| t == "mcp__*"), "{ro:?}");
+            // Resource reads aren't an `mcp__` tool and stay allowed.
+            assert!(!tools.iter().any(|t| t.contains("McpResource")), "{ro:?}");
+        }
+        for rw in [build_cli_args("m", "sys", 10, false), build_cli_args_resume("m", "sess", 10, false)] {
+            assert!(!denied(&rw[..]).iter().any(|t| t.starts_with("mcp__")), "{rw:?}");
+        }
+    }
+
+    #[test]
+    fn the_journal_names_the_mcp_servers_a_read_only_claude_stage_goes_without() {
+        use crate::orchestrator::cli_runner::{claude_state_path, read_only_mcp_notice, withheld_mcp_servers, READ_ONLY_MCP_OFF};
+        let repo = r#"{ "mcpServers": { "tracker": { "command": "npx" }, "docs": { "url": "https://x" } } }"#;
+        let state = r#"{
+          "mcpServers": { "github": { "command": "gh-mcp" }, "docs": {} },
+          "projects": {
+            "/ws/app": { "mcpServers": { "fs": { "command": "fs-mcp" } } },
+            "/elsewhere": { "mcpServers": { "other": {} } }
+          }
+        }"#;
+        assert_eq!(withheld_mcp_servers(repo, state, "/ws/app/"), vec!["docs", "fs", "github", "tracker"]);
+        assert_eq!(withheld_mcp_servers("\u{feff}{\"mcpServers\":{\"a\":{}}}", "", "/ws"), vec!["a"]);
+        assert!(withheld_mcp_servers("not json", "{\"mcpServers\": []}", "/ws").is_empty());
+        assert_eq!(read_only_mcp_notice(&[]), READ_ONLY_MCP_OFF);
+        assert_eq!(
+            read_only_mcp_notice(&["github".into(), "tracker".into()]),
+            format!("{READ_ONLY_MCP_OFF} Withheld: github, tracker.")
+        );
+        let home = std::path::Path::new("/home/u");
+        assert_eq!(claude_state_path(None, Some(home)), Some(home.join(".claude.json")));
+        assert_eq!(claude_state_path(Some("/cfg"), Some(home)), Some(std::path::PathBuf::from("/cfg/.claude.json")));
+        assert_eq!(claude_state_path(Some("rel"), Some(home)), Some(home.join(".claude.json")));
     }
 }
 
@@ -45872,6 +46790,67 @@ mod evidence_wiring_tests {
         assert_eq!(last(), json!({ "kind": "reset", "resumed": true, "touched": true }));
         start(false);
         assert_eq!(last(), json!({ "kind": "reset" }));
+        // How the worktree compares with when the session stopped (#1921).
+        entry("s1", json!({ "kind": "text", "text": "again" }));
+        let on = |worktree: Value| sink.emit(RUN_LOG_EVENT, json!({ "runId": "r1", "stageId": "s1", "reset": true, "resumed": true, "worktree": worktree }));
+        on(json!("changed"));
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true, "edited": true }));
+        on(json!("unknown"));
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true, "touched": true }));
+        on(Value::Null);
+        assert_eq!(last(), json!({ "kind": "reset", "resumed": true }));
+    }
+
+    /// A repository with one file, committed.
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.com"],
+            &["add", "-A"],
+            &["commit", "-qm", "init"],
+        ] {
+            let out = std::process::Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        dir
+    }
+
+    /// A snapshot reads the whole worktree, so a stage keeps one only for a
+    /// pass that a later edit would outdate (#1921).
+    #[tokio::test]
+    async fn only_a_pass_an_edit_would_outdate_keeps_a_snapshot() {
+        const CASES: [(&[&str], bool); 4] =
+            [(&["npm test"], true), (&["npm ci"], false), (&["npm test | tail"], false), (&["npm test", "sed -i s/a/b/ a.txt"], false)];
+        for (commands, kept) in CASES {
+            let dir = repo();
+            let (orch, db, run) = run_at(&dir.path().to_string_lossy(), "claude-sonnet-5", "cli", false, &[(commands, End::Asks)]);
+            assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+            let stage = db.lock().list_run_stages(&run).unwrap()[0].id.clone();
+            assert_eq!(db.lock().get_stage_parked_snapshot(&stage).unwrap().is_some(), kept, "{commands:?}");
+        }
+    }
+
+    /// The director edits a file while a stage waits at its question, then
+    /// answers it: the pass it ran before reads as before that edit (#1921).
+    #[tokio::test]
+    async fn an_edit_made_while_a_stage_waits_outdates_its_checks() {
+        for edits in [false, true] {
+            let dir = repo();
+            let script: [(&'static [&'static str], End); 2] = [(&["npm test"], End::Asks), (&[], End::Says("Tests pass."))];
+            let (orch, db, run) = run_at(&dir.path().to_string_lossy(), "claude-sonnet-5", "cli", false, &script);
+            assert_eq!(orch.run_to_pause(&run).await.unwrap(), RunStatus::Paused);
+            if edits {
+                std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+            }
+            let answer = CheckpointAction::AnswerBlocker { answers: vec!["B".into()], source: None };
+            assert_eq!(orch.resolve_checkpoint(&run, answer).await.unwrap(), RunStatus::Completed);
+            let ev = evidence_of(&db, &run).await;
+            let want = if edits { json!([{ "class": "test", "state": "stale" }]) } else { json!([]) };
+            assert_eq!((&ev["checks"][0]["beforeEdit"], &ev["unbacked"]), (&json!(edits), &want), "{ev}");
+        }
     }
 
     struct Turns(Mutex<VecDeque<LlmResponse>>);
@@ -45903,15 +46882,34 @@ mod evidence_wiring_tests {
     #[tokio::test]
     async fn an_api_stage_journals_what_its_commands_prove() {
         let dir = tempfile::tempdir().unwrap();
-        // A stand-in for the runner: it says all is well and exits as asked.
-        std::fs::write(dir.path().join("pytest"), "#!/bin/bash\necho 'all is well'\nexit \"$1\"\n").unwrap();
+        // A stand-in for the runner: it says all is well, and exits as asked
+        // or ends by the signal it is given.
+        let script = "#!/bin/bash\necho 'all is well'\ncase \"$1\" in [A-Z]*) kill -s \"$1\" $$ ;; esac\nexit \"$1\"\n";
+        std::fs::write(dir.path().join("pytest"), script).unwrap();
+        std::fs::set_permissions(dir.path().join("pytest"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let turn = |tool_use: LlmToolUse| LlmResponse { tool_uses: vec![tool_use], stop_reason: LlmStopReason::ToolUse, ..Default::default() };
         let call = |id: &str, input: Value, input_error: Option<String>| LlmToolUse { id: id.into(), name: "run_command".into(), input, input_error };
-        let runs = |code: &str| format!("chmod +x pytest; ./pytest {code}");
+        let runs = |code: &str| format!("./pytest {code}");
         for (command, want, exit_ok) in [
             (runs("0"), CheckResult::Passed, json!(true)),
             (runs("3"), CheckResult::Failed, json!(false)),
             (runs("3") + " | cat", CheckResult::Unknown, json!(true)),
+            // No failure of pytest's: no test collected, stopped by
+            // `timeout`, killed (#1921).
+            (runs("5"), CheckResult::Unknown, json!(false)),
+            (runs("124"), CheckResult::TimedOut, json!(false)),
+            (runs("137"), CheckResult::Unknown, json!(false)),
+            // A crash is a failure, whether the shell became the runner or
+            // says how it ended; a kill comes from outside.
+            (runs("SEGV"), CheckResult::Failed, json!(false)),
+            (runs("ABRT"), CheckResult::Failed, json!(false)),
+            (runs("SEGV") + " && true", CheckResult::Failed, json!(false)),
+            (runs("KILL"), CheckResult::Unknown, json!(false)),
+            (runs("TERM"), CheckResult::Unknown, json!(false)),
+            // The shell, or `tee`, couldn't open the file.
+            (runs("0") + " > nope/out.txt", CheckResult::Unknown, json!(false)),
+            ("set -o pipefail; ".to_string() + &runs("0") + " | tee nope/out.log", CheckResult::Unknown, json!(false)),
+            ("set -o pipefail; ".to_string() + &runs("3") + " | tee out.log", CheckResult::Failed, json!(false)),
             (runs("0") + " denied", CheckResult::Refused, Value::Null),
         ] {
             let done = LlmResponse { text: "done".into(), stop_reason: LlmStopReason::EndTurn, ..Default::default() };

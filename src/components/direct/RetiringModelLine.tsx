@@ -3,8 +3,7 @@ import type { PipelineWithStages } from "../../lib/ipc";
 import { blockingRetirement, crewModels, crewRetirements, retirementLine, samePlatformAsk } from "../../lib/modelRetirement";
 import { switchedDraft } from "../../lib/supersededModels";
 import { useModelRetirements } from "../../hooks/useModelRetirements";
-import { usePipelineStore } from "../../stores/pipelineStore";
-import { pushToast } from "../Toasts";
+import { saveCrewEdit } from "../../lib/crewEdit";
 
 interface Props {
   pipeline: PipelineWithStages;
@@ -21,7 +20,6 @@ interface Props {
  *  platform, and past its date the launcher holds Begin back. */
 export function RetiringModelLine({ pipeline, overrides, onSwitched }: Props) {
   const table = useModelRetirements(crewModels(pipeline.stages, overrides));
-  const save = usePipelineStore((s) => s.save);
   const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -40,19 +38,11 @@ export function RetiringModelLine({ pipeline, overrides, onSwitched }: Props) {
   const switchCrew = async () => {
     if (!replacement) return;
     setSaving(true);
-    try {
-      const id = await save(switchedDraft(pipeline, savedIds, replacement));
-      onSwitched(id, ids, replacement);
-      setConfirming(false);
-    } catch (e) {
-      pushToast({
-        level: "error",
-        title: "Couldn't switch this crew",
-        body: (e instanceof Error ? e.message : String(e)).replace(/^other: /, ""),
-      });
-    } finally {
-      setSaving(false);
-    }
+    const id = await saveCrewEdit(pipeline, (crew) => switchedDraft(crew, savedIds, replacement), { title: "Couldn't switch this crew", again: "switch it again" });
+    setSaving(false);
+    if (id === null) return;
+    onSwitched(id, ids, replacement);
+    setConfirming(false);
   };
 
   return (

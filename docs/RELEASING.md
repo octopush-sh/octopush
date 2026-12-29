@@ -105,7 +105,14 @@ shows. Without it, the notes fall back to the generic `Octopush <version>` text.
     in the job summary.
   An older `release/v*` PR still open is closed as superseded. The PM merges it
   (VISION.md §8), or the owner does with `merge web#N`; until then the website's
-  consistency gate fails for web builds. None of these jobs can undo the promotion.
+  consistency gate fails for web builds.
+
+  `release-posts` starts `social-owned.yml` for the version just promoted
+  ([`ROUTINES.md`](ROUTINES.md#owned-posts)). It waits only for the promotion, not
+  for the jobs above. If it can't start the posts, it stays green and the run's
+  summary says so, with the command to start them by hand.
+
+  None of these jobs can undo the promotion.
   If only `homebrew-tap`, `web-gate` or `web-version` failed, use **Re-run failed jobs**:
   re-running all jobs stops at promote's "not a prerelease" check, because the version
   is already stable. Re-running a failed `homebrew-tap` re-runs the two website jobs
@@ -137,10 +144,16 @@ twice a day ([`ROUTINES.md`](ROUTINES.md)):
   that aren't just a release bump, CI is green on main's head, and no `release`
   workflow run is in progress. In Actions it waits up to 30 min for main's CI
   to finish, and it re-runs a CI run whose only problem was a job GitHub never
-  gave a runner (macOS capacity). Such a run gets 8 attempts in all, shared by
-  everything that re-runs it ([`ROUTINES.md`](ROUTINES.md#runs-that-never-got-a-runner)).
-  Off Actions it doesn't wait.
-- **`run`** computes the next patch version, and in a temporary worktree of
+  gave a runner (macOS capacity). If main moves meanwhile, it waits for the new
+  head's CI, within the same 30 min. Exit 1 means nothing to cut now (no
+  changes, a red main, a release running); 3 that the wait ended with no result,
+  which fails the workflow run and is said in its summary. A check that hangs is
+  cut 2 minutes after the wait's limit, as an error (2). A run that found no
+  runner gets 8 attempts in all, shared by everything that re-runs it
+  ([`ROUTINES.md`](ROUTINES.md#runs-that-never-got-a-runner)). Off Actions it
+  doesn't wait.
+- **`run`** checks again, and leaves (exit 0) if there is nothing to cut any
+  more; else it computes the next patch version, and in a temporary worktree of
   `origin/main`: creates `release/v<next>`, runs `npm ci`, `node
   scripts/whats-new.mjs collect <next> --since v<prev>`, `npm run clips:record --
   <next>` when that script exists (optional — a failure is logged and skipped),
