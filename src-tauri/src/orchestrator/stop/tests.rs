@@ -450,7 +450,7 @@ fn stop_turns_off_the_wait_for_the_claude_plan() {
 fn stop_right_after_a_plan_park_turns_off_its_resume_too() {
     let c = crew(&[escalating()], &["wall"], false);
     c.on(c.orch.run_to_pause(&c.run)).unwrap();
-    assert_eq!(c.db.lock().list_due_plan_resumes(i64::MAX).unwrap(), [c.run.clone()], "it would resume by itself");
+    assert_eq!(c.db.lock().list_due_plan_resumes(i64::MAX).unwrap(), [c.run.as_str()], "it would resume by itself");
     c.on(c.orch.stop_run(&c.run)).unwrap();
     assert!(c.db.lock().list_due_plan_resumes(i64::MAX).unwrap().is_empty());
     assert!(c.journal(0).contains("Automatic resume turned off"), "{}", c.journal(0));
@@ -593,12 +593,17 @@ fn stop_before_an_api_stage_starts_no_mcp_server() {
 }
 
 /// A detached run's park as its app relays it: silent when the person's own
-/// Stop left a stage unstarted, a decision when a stage halted.
+/// Stop left a stage unstarted, a decision when a stage halted or when its
+/// budget parked the stage before the Stop could.
 #[test]
 fn a_detached_stop_pings_only_as_it_does_in_the_app() {
-    for (before_start, relayed) in [(true, "director"), (false, "decision")] {
+    for (before_start, spent, relayed) in [(true, false, "director"), (false, false, "decision"), (true, true, "decision")] {
         // The crew's orchestrator is the worker's; `app` is the app's.
         let c = crew(&[escalating()], &["broke"], true);
+        if spent {
+            c.db.lock().set_run_budget(&c.run, Some(1.0)).unwrap();
+            c.db.lock().set_run_cost(&c.run, 1.0, 0.0).unwrap();
+        }
         let heard = Arc::new(Finger::default());
         let app = Orchestrator::new(Arc::clone(&c.db), Arc::clone(&heard) as Arc<dyn EventSink>);
         assert!(c.db.lock().reserve_worker_lease(&c.run, "nonce").unwrap());
@@ -621,7 +626,8 @@ fn a_detached_stop_pings_only_as_it_does_in_the_app() {
             tokio::join!(worker, button)
         });
         app.bridge_tick().unwrap();
-        assert_eq!((c.starts().len(), heard.checkpoints.lock().clone()), (usize::from(!before_start), vec![relayed.to_string()]));
+        assert_eq!((c.starts().len(), heard.checkpoints.lock().clone()), (usize::from(!before_start), vec![relayed.to_string()]), "spent: {spent}");
+        assert_eq!(c.journal(0).contains("budget reached"), spent);
     }
 }
 

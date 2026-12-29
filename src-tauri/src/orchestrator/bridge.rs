@@ -273,11 +273,13 @@ impl Orchestrator {
                     .find(|s| s.status == "awaiting_checkpoint" || s.status == "failed")
                 {
                     // A repaired error is always news; only a stage left
-                    // unstarted can be the director's own (silent) hand. One
-                    // that halted or reached its gate is a decision, as in an
-                    // in-process drive.
+                    // unstarted by the Pause or Stop itself can be the
+                    // director's own (silent) hand. One that halted, reached
+                    // its gate, or that a budget or the secret guard parked
+                    // first is a decision, as in an in-process drive.
                     let unstarted = s.status == "awaiting_checkpoint" && s.started_at.is_none();
-                    let reason = if !repaired_error && by_hand && unstarted {
+                    let own_park = by_hand && unstarted && parked_by_hand(&self.db.lock(), &s.id)?;
+                    let reason = if !repaired_error && own_park {
                         "director"
                     } else if !repaired_error {
                         // A Claude plan park with a scheduled resume needs nobody.
@@ -387,6 +389,27 @@ impl Orchestrator {
             .join("|");
         Some((run.status, run.cost_usd, run.baseline_usd, sig))
     }
+}
+
+/// The journal lines a Pause or a Stop leaves on the stage it parks before
+/// it starts.
+const HAND_PARKS: [&str; 3] = [
+    super::PAUSED_BY_DIRECTOR,
+    super::stop::STOPPED_BEFORE_START,
+    super::first_build::STOPPED_WHILE_PROVING,
+];
+
+/// Whether the director's own Pause or Stop parked `stage_id`: its last
+/// notice is one of [`HAND_PARKS`]. A gate that parked it first (a budget,
+/// the secret guard, files changed side by side) leaves its own notice there.
+fn parked_by_hand(db: &crate::db::Db, stage_id: &str) -> AppResult<bool> {
+    let notices = db.stage_log_notices(stage_id)?;
+    let last = notices
+        .iter()
+        .rev()
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(e).ok())
+        .find(|v| v.get("kind").and_then(|k| k.as_str()) == Some("notice"));
+    Ok(last.is_some_and(|v| v.get("text").and_then(|t| t.as_str()).is_some_and(|t| HAND_PARKS.contains(&t))))
 }
 
 fn entry_is_reset(entry_json: &str) -> bool {

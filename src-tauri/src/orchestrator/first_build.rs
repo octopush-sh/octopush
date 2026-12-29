@@ -56,6 +56,11 @@ pub const STAGE_TOOLS: [&str; 7] = ["read_file", "list_files", "grep", "glob", "
 /// (a review role is read-only anyway).
 pub const REVIEW_TOOLS: [&str; 5] = ["read_file", "list_files", "grep", "glob", "run_command"];
 
+/// The journal line of the stage a Stop parked while the boundary was being
+/// proven.
+pub(crate) const STOPPED_WHILE_PROVING: &str =
+    "stopped by the director while the sandbox was being proven; no stage started";
+
 /// The position Ask for changes sends a First build back to: First
 /// increment, the first writer after Scaffold.
 pub const CHANGES_FROM_POSITION: i64 = 2;
@@ -1204,7 +1209,7 @@ impl super::Orchestrator {
             return Ok(Gate::Aborted);
         }
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
-            let entry = json!({ "kind": "notice", "text": "stopped by the director while the sandbox was being proven; no stage started" });
+            let entry = json!({ "kind": "notice", "text": STOPPED_WHILE_PROVING });
             self.first_build_note(&run.id, &carrier.id, &entry);
             self.park_for_first_build(&run.id, &carrier.id, "director")?;
             return Ok(Gate::Parked);
