@@ -2858,6 +2858,12 @@ export const ipc = {
    *  models (loopback), key variables (presence only) and the keys Octopush
    *  holds. No sign-in check, nothing sent off the Mac, never a key value. */
   detectConnections: () => invoke<Connections>("detect_connections"),
+  /** What the model server behind `providerName` has, asked of the server:
+   *  the builtin `ollama` or the person's own provider, on a base URL on this
+   *  Mac only (any other: `not-probed`, nothing sent). No key, no redirect
+   *  followed, all within 3 s; never cached. Rejects for an unknown provider. */
+  discoverLocalModels: (providerName: string) =>
+    invoke<LocalModels>("discover_local_models", { providerName }),
   /** "Use Claude Code": runs `claude auth status` (up to 15 s). Signed in,
    *  the choice is remembered. */
   connectClaudeCli: () => invoke<CliConnect>("connect_claude_cli"),
@@ -2976,6 +2982,38 @@ export interface ProjectContents {
   sandboxed: boolean;
   /** It is the Sketchbook's hidden folder. */
   sketchbook: boolean;
+}
+
+/** Whether a local model takes tools or images: what its server said. */
+export type LocalSupport = "yes" | "no" | "unknown";
+
+/** One model a server on this Mac has (mirrors Rust `local_models::LocalModel`).
+ *  A fact the server didn't give is null or `unknown`, never a guess. */
+export interface LocalModel {
+  id: string;
+  /** On disk, in bytes (Ollama only). */
+  sizeBytes: number | null;
+  /** The parameter count as the server writes it (`7.6B`; Ollama only). */
+  parameters: string | null;
+  /** As the server writes it (`Q4_K_M`, `4bit`). */
+  quantization: string | null;
+  /** The longest context the model was trained for. */
+  nativeContext: number | null;
+  /** The context it is served with now: only while it is loaded. */
+  servedContext: number | null;
+  tools: LocalSupport;
+  vision: LocalSupport;
+}
+
+/** What `discover_local_models` returns (mirrors Rust `local_models::LocalModels`). */
+export interface LocalModels {
+  provider: string;
+  base: string;
+  /** `not-probed`: off this Mac, or a builtin other than Ollama; nothing was sent. */
+  state: "not-probed" | "down" | "timed-out" | "unreadable" | "answered";
+  /** The API that answered; `openai-compatible` is `/v1/models`, ids only. */
+  server: "ollama" | "lm-studio" | "openai-compatible" | null;
+  models: LocalModel[];
 }
 
 /** What `detect_connections` returns (mirrors Rust `connection::Connections`). */

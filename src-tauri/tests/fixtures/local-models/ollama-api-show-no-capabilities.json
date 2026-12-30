@@ -1,0 +1,20 @@
+{
+  "license": "a made-up license line for the test",
+  "modelfile": "# a made-up modelfile for the test\nFROM sample-old:3b\n",
+  "parameters": "temperature 0.8",
+  "template": "{{ .Prompt }}",
+  "details": {
+    "parent_model": "",
+    "format": "gguf",
+    "family": "llama",
+    "families": ["llama"],
+    "parameter_size": "3.2B",
+    "quantization_level": "Q8_0"
+  },
+  "model_info": {
+    "general.architecture": "llama",
+    "general.parameter_count": 3212749888,
+    "llama.context_length": 131072
+  },
+  "modified_at": "2026-12-03T09:00:00.000000+01:00"
+}

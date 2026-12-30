@@ -50,6 +50,7 @@ pub mod production;
 pub mod project_contents;
 pub mod project_instructions;
 pub mod instruction_memory;
+pub mod local_models;
 pub mod pty_client;
 pub mod pty_daemon;
 mod pty_manager;
@@ -582,6 +583,8 @@ pub fn run() {
             commands::connect_claude_code,
             // First-run connections (#1319)
             commands::detect_connections,
+            // Models on this Mac (#1970)
+            commands::discover_local_models,
             commands::connect_claude_cli,
             commands::connect_codex_cli,
             commands::connect_env_key,

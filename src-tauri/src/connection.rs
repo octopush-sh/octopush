@@ -402,7 +402,7 @@ pub fn ollama_base(providers: &[ProviderConfig], base_urls: &HashMap<String, Str
 
 /// Ollama's own API endpoint `name` for a base URL (`http://localhost:11434/v1`,
 /// `tags` → `http://localhost:11434/api/tags`).
-fn ollama_api_url(base: &str, name: &str) -> String {
+pub(crate) fn ollama_api_url(base: &str, name: &str) -> String {
     let b = base.trim().trim_end_matches('/');
     let b = b.strip_suffix("/v1").unwrap_or(b);
     format!("{b}/api/{name}")
@@ -516,7 +516,7 @@ async fn ask_ollama_tools(client: &reqwest::Client, url: &str, names: &[String],
 /// cross-host hop, and follows https to http), and a loopback answer could
 /// send detection off the Mac. No proxy for a server on this Mac. `None`
 /// when no such client can be built: nothing is sent then (fail closed).
-fn no_redirect_client(base: &str) -> Option<reqwest::Client> {
+pub(crate) fn no_redirect_client(base: &str) -> Option<reqwest::Client> {
     let local = crate::providers::is_loopback_base(base);
     let shape = |b: reqwest::ClientBuilder| {
         let b = b.redirect(reqwest::redirect::Policy::none()).connect_timeout(crate::tls::CONNECT_TIMEOUT);
@@ -1025,7 +1025,7 @@ pub fn classify_key_answer(status: u16, body: &str, key: &str) -> KeyCheck {
 
 /// At most `cap` bytes of a response body, and whether the whole body fit
 /// (`false` also for a body cut off by an error). Stops reading past `cap`.
-async fn bounded_bytes(mut resp: reqwest::Response, cap: usize) -> (Vec<u8>, bool) {
+pub(crate) async fn bounded_bytes(mut resp: reqwest::Response, cap: usize) -> (Vec<u8>, bool) {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         match resp.chunk().await {

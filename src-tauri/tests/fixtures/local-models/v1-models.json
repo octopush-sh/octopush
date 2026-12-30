@@ -1,0 +1,7 @@
+{
+  "object": "list",
+  "data": [
+    { "id": "sample-served-model", "object": "model", "created": 1766822400, "owned_by": "local" },
+    { "id": "sample-second-model", "object": "model", "created": 1766822400, "owned_by": "local" }
+  ]
+}

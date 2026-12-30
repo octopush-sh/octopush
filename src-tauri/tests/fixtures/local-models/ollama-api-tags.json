@@ -1,0 +1,49 @@
+{
+  "models": [
+    {
+      "name": "sample-coder:7b",
+      "model": "sample-coder:7b",
+      "modified_at": "2026-12-01T09:00:00.000000+01:00",
+      "size": 4683087332,
+      "digest": "0000000000000000000000000000000000000000000000000000000000000001",
+      "details": {
+        "parent_model": "",
+        "format": "gguf",
+        "family": "qwen2",
+        "families": ["qwen2"],
+        "parameter_size": "7.6B",
+        "quantization_level": "Q4_K_M"
+      }
+    },
+    {
+      "name": "sample-vision:11b",
+      "model": "sample-vision:11b",
+      "modified_at": "2026-12-02T09:00:00.000000+01:00",
+      "size": 7816589186,
+      "digest": "0000000000000000000000000000000000000000000000000000000000000002",
+      "details": {
+        "parent_model": "",
+        "format": "gguf",
+        "family": "mllama",
+        "families": ["mllama"],
+        "parameter_size": "10.7B",
+        "quantization_level": "Q4_K_M"
+      }
+    },
+    {
+      "name": "sample-old:3b",
+      "model": "sample-old:3b",
+      "modified_at": "2026-12-03T09:00:00.000000+01:00",
+      "size": 2019393189,
+      "digest": "0000000000000000000000000000000000000000000000000000000000000003",
+      "details": {
+        "parent_model": "",
+        "format": "gguf",
+        "family": "llama",
+        "families": ["llama"],
+        "parameter_size": "3.2B",
+        "quantization_level": "Q8_0"
+      }
+    }
+  ]
+}
